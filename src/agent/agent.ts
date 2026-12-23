@@ -104,6 +104,7 @@ import {
 	refreshReadinessPath,
 	writeParsedRefreshReadiness,
 } from "../mirror/paths.ts";
+import { inspectLocalIndexReadiness } from "../mirror/readiness.ts";
 import {
 	detectMirrorStaleness,
 	isPathExcluded,
@@ -1543,6 +1544,11 @@ export class AutoRAGAgent {
 		this.searchToolNames = new Set([...SEARCH_TOOLS, ...singleDatasourceTools.map((tool) => tool.name)]);
 
 		const versionBadge = (sourcePath: string): string => this.versionBadgeFor(sourcePath);
+		const localIndexReadiness = () =>
+			inspectLocalIndexReadiness(
+				this.workspaceProjectRoot,
+				options.minSync?.workspacePath ?? minSyncWorkspaceRoot(this.workspaceProjectRoot),
+			);
 		const searchMinSyncTool = createSearchMinSyncDocumentsTool(
 			() => {
 				const baseMethod = this.remoteFilteredRetrievalMethod(this.minSyncMethod);
@@ -1552,11 +1558,12 @@ export class AutoRAGAgent {
 			},
 			(scope) => this.resolveRetrievalScope(scope),
 			this.evidenceLedger,
-			{ recordCut: this.limits.recordCut, versionBadge },
+			{ recordCut: this.limits.recordCut, versionBadge, localIndexReadiness },
 		);
 		const searchAllTool = createSearchAllDocumentsTool(this, this.evidenceLedger, {
 			recordCut: this.limits.recordCut,
 			versionBadge,
+			localIndexReadiness,
 		});
 		const loadDatasourceSkillTool = createLoadDatasourceSkillTool(this);
 		const scanDuplicateDocumentsTool =
