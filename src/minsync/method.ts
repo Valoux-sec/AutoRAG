@@ -170,6 +170,13 @@ export class MinSyncVectorMethod implements RetrievalMethod {
 		return stripNativeEmbedderPrefix(id);
 	}
 
+	querySparseModel(): string | undefined {
+		if (readBuiltWorkspaceTier(this.workspacePath) === "bm25-only") return undefined;
+		const id = this.sparse?.id;
+		if (id === undefined || isSparseDisabled(this.sparse)) return undefined;
+		return stripNativeEmbedderPrefix(id);
+	}
+
 	beginFirstBuild(): FirstBuildSession | undefined {
 		return beginFirstBuild(this.workspacePath);
 	}

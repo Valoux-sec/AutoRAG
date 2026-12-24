@@ -4517,12 +4517,19 @@ export class AutoRAGAgent {
 			typeof this.minSyncMethod.queryEmbedderModel === "function"
 				? this.minSyncMethod.queryEmbedderModel()
 				: undefined;
+		const sparseEmbedderModel =
+			typeof this.minSyncSparseMethod?.querySparseModel === "function"
+				? this.minSyncSparseMethod.querySparseModel()
+				: undefined;
 		return retrieveMinSyncChannelUnion(channels, searchQuery, {
 			retrievalOptions: options,
 			track: (entry, run) =>
 				this.searchProgress.track(entry.id, entry.label, run, {
 					count: (found) => found.length,
 					...(entry.id === "minsync" && denseEmbedderModel !== undefined ? { model: denseEmbedderModel } : {}),
+					...(entry.id === "minsync-sparse" && sparseEmbedderModel !== undefined
+						? { model: sparseEmbedderModel }
+						: {}),
 				}),
 			onChannelFailure: ({ entry, error }) => {
 				const kind = entry.id === "minsync" ? "dense" : entry.id === "minsync-sparse" ? "SPLADE" : "BM25";
