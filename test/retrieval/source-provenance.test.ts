@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	captureLocalSourceVersion,
 	isLocalFileSourceVersion,
-	isLocalSourceInScope,
 	SourceVerifier,
 } from "../../src/retrieval/source-provenance.ts";
 
@@ -109,12 +108,5 @@ describe("local source provenance", () => {
 		expect(verifier.verify(file, stored)?.status).toBe("unchanged");
 		expect(verifier.verify(file, stored)?.status).toBe("unchanged");
 		expect(verifier.reads).toBe(1);
-	});
-
-	it("checks whether a local source is inside the configured scope", () => {
-		expect(isLocalSourceInScope(file, { searchPaths: [root] })).toBe(true);
-		expect(isLocalSourceInScope(file, { searchPaths: [root], excludePaths: [file] })).toBe(false);
-		expect(isLocalSourceInScope(file, { searchPaths: [join(root, "other")] })).toBe(false);
-		expect(isLocalSourceInScope("https://example.com/page", { searchPaths: [root] })).toBe(false);
 	});
 });

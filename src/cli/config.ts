@@ -44,6 +44,7 @@ import {
 import { isDazziSignedIn, readDazziLoginToken } from "../cloud/credential.ts";
 import { registerDazziProvider } from "../cloud/provider.ts";
 import { resolveAutoRAGHome } from "../config/home.ts";
+import { createConnectorProvenanceResolver } from "../datasource/connector-source-provenance.ts";
 import { embeddingEndpointSource } from "../datasource/embedding-env.ts";
 import { discrawlEmbeddingRuntimeFor } from "../datasource/skills/discrawl/embedding.ts";
 import { buildDatasourceSkills, type DatasourcesConfig } from "../datasource/skills/factory.ts";
@@ -2386,6 +2387,10 @@ export function buildAgentOptions(
 			}),
 	});
 	opts.embedder = embedder;
+	opts.connectorProvenance = createConnectorProvenanceResolver({
+		workspaceRoot: config.workspacePath,
+		datasources: config.datasources,
+	});
 	if (config.datasources !== undefined) {
 		const { skills, unknown, retired } = buildDatasourceSkills(config.datasources, config.workspacePath, {
 			embedder,

@@ -59,28 +59,36 @@ Alongside the numbered results, the harness produces a `mapping`: one entry per 
 A `reportSchema` ([src/agent/results.ts](https://github.com/Marker-Inc-Korea/AutoRAG/blob/main/src/agent/results.ts)) is the persisted/typed shape and the input contract for external curation, where an agent curated the evidence and no harness ledger exists. It requires a one-to-one `results`/`mapping`, result and evidence `confidence` in `[0, 1]`, and fills a default `evidenceRefs` entry from each mapping entry's `source`/`method`/`content` when none is given. The librarian itself never produces this shape from the model: it writes a plain answer and the harness derives the results.
 
 - **`autorag lite report <query> [--input FILE]`** persists a structured report submitted by an external curator (reads the file, or stdin when `--input` is omitted). MCP exposes it as `autorag.report`.
-- **`autorag evidence <sessionId> [--result N]`** shows the persisted source/chunk evidence attached to one search session (a `searchDocuments` run). It reads the curated results and evidence chunks from the retrieval memory file (`~/.autorag/memory.json` by default), filters to the session, and prints each result's chunks with `source`, `method`, `evidenceId`, `chunkIndex`, `lineNumber`/`lineEnd`, `pageStart`/`pageEnd`, `section`, `excerpt`, and `content`, plus `sourceVersion` and the live `verification` for local files (checked with the configured search scope). `--result N` narrows to one result number; the command exits 2 when no evidence is found and 1 on error.
+- **`autorag evidence <sessionId> [--result N]`** shows the persisted source/chunk evidence attached to one search session (a `searchDocuments` run). It reads the curated results and evidence chunks from the retrieval memory file (`~/.autorag/memory.json` by default), filters to the session, and prints each result's chunks with `source`, `method`, `evidenceId`, `chunkIndex`, `lineNumber`/`lineEnd`, `pageStart`/`pageEnd`, `section`, `excerpt`, and `content`, plus `sourceVersion` and the live `verification` for local files and connector local archives (checked with the configured search scope and datasources; server-source connectors are reported as not checked locally). `--result N` narrows to one result number; the command exits 2 when no evidence is found and 1 on error.
 - MCP also exposes `autorag.evidence` for the same evidence, keyed by session.
 
 ## Revalidating reused evidence
 
-Phase 1 covers local files only. When the harness collects a local file source (in the evidence ledger or when a report is ingested), it records `sourceVersion`: `{ kind: "local-file", version, sha256 }`, where `version` is `${size}:${mtimeMs}` and `sha256` is the SHA-256 of the whole file. Judged evidence and evidence chunks persisted in retrieval memory keep the same provenance.
+When the harness collects a source (in the evidence ledger or when a report is ingested), it records `sourceVersion` when it can:
 
-Before evidence is reused, the harness applies the current search scope first (`searchPaths` and `excludePaths`), then reads the file and compares its SHA-256 with the recorded one. Each verification pass caches by source, recorded version, and SHA-256, so repeated citations of one source are read once per pass.
+- `local-file` (local files): `{ kind: "local-file", version, sha256 }`, where `version` is `${size}:${mtimeMs}` and `sha256` is the SHA-256 of the whole file.
+- `local-archive` (connector local archives): `{ kind: "local-archive", connector, instanceId, recordId, sha256 }`, where `recordId` is the local message, page, note, or chunk ID and `sha256` is the SHA-256 of the stored record text at capture time.
+- `server-source` (connectors that read a server original): `{ kind: "server-source", connector, instanceId }`.
+
+Judged evidence and evidence chunks persisted in retrieval memory keep the same provenance.
+
+Local archive connectors: chunk-store connectors (`github`, `github-gist`, `rss`, `apple-notes`, `bookmarks`), chat archives (`discord`, `telegram`, `whatsapp`, `teams`, `slack`, `imessage`, `kakao`), `notion`, `obsidian`, `mailcrawl`, `wombat`, and `clawgallery`. A `wombat` chunk is checked against the text recorded for its chunk ID in the local catalog while its session is still present. A `clawgallery` image is checked against the latest active record in `images.jsonl` and its current caption in `captions.jsonl` (`title` then `description`, or the image path when uncaptioned). `lark` and `nogon` record `server-source`.
+
+Before evidence is reused, the harness applies the current search scope to local file paths, then reads the current source and compares it with the recorded version: SHA-256 for local files and local archives (looked up by message/document ID), and no local read for server sources. Each verification pass caches by source and recorded version identity, so repeated citations of one source are read once per pass; archive reads count as reads.
 
 | Status | Meaning |
 |---|---|
-| `unchanged` | The local file is readable, in scope, and its SHA-256 matches the recorded value |
-| `modified` | The file changed, or the path is not a regular file (`reason: "not-a-regular-file"`); `currentVersion` and `currentSha256` carry the current values when the file was read |
-| `deleted` | The file no longer exists at the recorded path |
+| `unchanged` | Local file: readable, in scope, and its SHA-256 matches the recorded value |
+| `local-copy-match` | Local archive record: found by ID and its text SHA-256 matches the recorded value |
+| `modified` | The file or archive record text changed (`currentVersion` and `currentSha256` carry current values when read); a non-regular file adds `reason: "not-a-regular-file"` |
+| `deleted` | The local file or archive record no longer exists at the recorded path or ID |
 | `access-denied` | Scope or permissions block the check; `reason` is `outside-search-scope`, `excluded`, or `permission-denied` |
-| `unverifiable` | The record stores no local file version (legacy record), or reading the file failed for a reason other than missing or permission denied |
+| `server-source` | The source is a server original; it is not checked locally (`sourceCheckStatusLabel` prints "server source (not checked locally)") |
+| `unverifiable` | No verified local copy can be checked: `reason: "missing-source-version"` (no recorded version), `reason: "archive-unavailable"` (local archive missing, unreadable, or its connector is no longer configured), `reason: "archive-not-supported"` (connector archive not supported yet), or no reason for version-less local files |
 
-- **Same conversation:** evidence collected in an earlier turn or restored from the session is rechecked when the answer is derived. A non-`unchanged` local source raises a `reused-source-unverified` diagnostic (`source: "agent"`, `reason`: the status). The answer and its citations stay as generated.
-- **Retrieval memory:** a non-`unchanged` local record is left out of the memory context and listed under `Omitted Reused Evidence (not current evidence)`. A `reused-source-unverified` diagnostic (`source: "memory"`) records the omission.
-- **Inspecting:** `autorag evidence <session>` rechecks persisted local chunks with the configured search scope and shows `sourceVersion` and `verification` (`status`, optional `reason`, and the current values when the file changed; JSON also carries `checkedAt`). Text output prints `sourceVersion.version`, `sourceSha256`, and the verification status, reason, and current values when modified. A version-less local chunk outside the current scope gets no verification.
-
-Datasource and web sources are not rechecked in phase 1.
+- **Same conversation:** evidence collected in an earlier turn or restored from the session is rechecked when the answer is derived. A source whose status is neither `unchanged` nor `local-copy-match` raises a `reused-source-unverified` diagnostic (`source: "agent"`, `reason`: the status). The answer and its citations stay as generated.
+- **Retrieval memory:** a record whose status is not verified (`unchanged` or `local-copy-match`) is left out of the memory context and listed under `Omitted Reused Evidence (not current evidence)` with its status label. A `reused-source-unverified` diagnostic (`source: "memory"`) records the omission.
+- **Inspecting:** `autorag evidence <session>` rechecks persisted chunks with the configured search scope and datasource config and shows `sourceVersion` and `verification` (`status`, optional `reason`, and the current values when the source changed; JSON also carries `checkedAt`). Text output prints local-file fields (`sourceVersion.version`, `sourceSha256`), local-archive fields (`sourceArchive`, `sourceRecordId`, `sourceSha256`), the server-source `sourceConnector`, and the verification status, reason, and current values when modified. A version-less local chunk outside the current scope gets no verification. A version-less connector chunk whose connector is no longer configured is reported as `unverifiable` (`reason: "archive-unavailable"` for a local archive, `reason: "missing-source-version"` for a server source) when its source path uses a known connector namespace; a removed custom registration alias cannot be identified and still gets no verification. Reused citations and memory excerpts for the identified source raise the same `reused-source-unverified` diagnostic or omission.
 
 ## How locations are measured
 

@@ -5,10 +5,15 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { recordStructuredResultsSession } from "../../src/agent/search-documents.ts";
 import { evidenceFor } from "../../src/cli/commands/evidence.ts";
 import { createAutoRAGLite } from "../../src/core.ts";
+import { createConnectorProvenanceResolver } from "../../src/datasource/connector-source-provenance.ts";
 import { loadMemoryContext } from "../../src/memory/context.ts";
 import type { JudgedEvidenceRecord } from "../../src/memory/judged-evidence.ts";
 import { RetrievalMemory } from "../../src/memory/memory.ts";
-import { captureLocalSourceVersion, SourceVerifier } from "../../src/retrieval/source-provenance.ts";
+import {
+	captureLocalSourceVersion,
+	captureSourceVersion,
+	SourceVerifier,
+} from "../../src/retrieval/source-provenance.ts";
 
 let root: string;
 let docs: string;
@@ -227,6 +232,163 @@ describe("reused local source revalidation in memory context", () => {
 
 		writeFileSync(file, "changed report body");
 		const after = evidenceFor(lite.getMemorySchema(), response.sessionId, undefined, scope);
+		expect(after.results[0]?.chunks[0]).toMatchObject({ verification: { status: "modified" } });
+	});
+
+	it("omits a version-less connector citation whose connector is no longer configured", async () => {
+		const source = "/github/default/chunks/issue-1";
+		const memory = memoryWith([
+			record({ conversationId: "current", source, title: "Omitted unconfigured connector" }),
+		]);
+		const connectors = createConnectorProvenanceResolver({ workspaceRoot: root, datasources: {} });
+		const verifier = new SourceVerifier({ connectors, scope: { searchPaths: [docs] } });
+		const context = await loadMemoryContext(memory, "budget memo owner", {
+			conversationId: "current",
+			verifySource: (candidate) => verifier.verify(candidate.source, candidate.sourceVersion),
+		});
+
+		expect(context.current).toEqual([]);
+		expect(context.sourceIssues).toEqual([{ source, status: "unverifiable", reason: "archive-unavailable" }]);
+		expect(context.text).toContain("unverifiable (local archive unavailable)");
+		expect(context.text).not.toContain("Omitted unconfigured connector");
+	});
+
+	it("keeps a local-copy-match connector record and omits server-source records with labels", async () => {
+		const workspace = join(root, "workspace");
+		const store = join(workspace, ".autorag", "datasources", "github", "default");
+		mkdirSync(store, { recursive: true });
+		const writeChunks = (content: string): void => {
+			writeFileSync(
+				join(store, "chunks.json"),
+				JSON.stringify({
+					version: 1,
+					skill: "github",
+					instance: "default",
+					updatedAt: 1,
+					chunks: [{ chunkId: "issue-1", docId: "doc-1", hierarchy: [], content, metadata: {} }],
+				}),
+			);
+		};
+		writeChunks("archive body");
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: { github: true, lark: true },
+		});
+		const archiveSource = "/github/default/chunks/issue-1";
+		const archiveVersion = captureSourceVersion(archiveSource, { connectors });
+		const serverSource = "/lark/default/messages/msg-1";
+		const serverVersion = captureSourceVersion(serverSource, { connectors });
+		const memory = memoryWith([
+			record({
+				conversationId: "current",
+				source: archiveSource,
+				title: "Visible archive",
+				sourceVersion: archiveVersion,
+			}),
+			record({
+				conversationId: "current",
+				source: serverSource,
+				title: "Omitted server",
+				sourceVersion: serverVersion,
+			}),
+		]);
+		const verifier = new SourceVerifier({ connectors });
+		const context = await loadMemoryContext(memory, "budget memo owner", {
+			conversationId: "current",
+			verifySource: (candidate) => verifier.verify(candidate.source, candidate.sourceVersion),
+		});
+
+		expect(context.current.map((entry) => entry.title)).toEqual(["Visible archive"]);
+		expect(context.sourceIssues).toEqual([{ source: serverSource, status: "server-source" }]);
+		expect(context.text).toContain("Visible archive");
+		expect(context.text).not.toContain("Omitted server");
+		expect(context.text).toContain("server source (not checked locally)");
+		expect(verifier.reads).toBe(1);
+
+		writeChunks("changed archive body");
+		const next = await loadMemoryContext(memory, "budget memo owner", {
+			conversationId: "current",
+			verifySource: (candidate) =>
+				new SourceVerifier({ connectors }).verify(candidate.source, candidate.sourceVersion),
+		});
+		expect(next.current).toEqual([]);
+		expect(next.sourceIssues).toEqual(
+			expect.arrayContaining([
+				{ source: archiveSource, status: "modified" },
+				{ source: serverSource, status: "server-source" },
+			]),
+		);
+	});
+
+	it("captures connector provenance when a fresh lite report is recorded", () => {
+		const store = join(root, ".autorag", "datasources", "github", "default");
+		mkdirSync(store, { recursive: true });
+		const writeChunks = (content: string): void => {
+			writeFileSync(
+				join(store, "chunks.json"),
+				JSON.stringify({
+					version: 1,
+					skill: "github",
+					instance: "default",
+					updatedAt: 1,
+					chunks: [{ chunkId: "issue-1", docId: "doc-1", hierarchy: [], content, metadata: {} }],
+				}),
+			);
+		};
+		writeChunks("report archive body");
+		const configPath = join(root, "config.json");
+		writeFileSync(
+			configPath,
+			JSON.stringify({
+				searchPaths: [docs],
+				workspacePath: root,
+				memoryPath,
+				minSync: { autoInstall: false },
+				lightfind: false,
+				datasources: { github: true },
+			}),
+		);
+		const lite = createAutoRAGLite({ flags: { config: configPath }, cwd: root });
+		const source = "/github/default/chunks/issue-1";
+		const response = lite.recordReport("connector query", {
+			answer: "Connector answer [1].",
+			results: [
+				{
+					number: 1,
+					title: "Connector",
+					summary: "Connector summary",
+					evidence: [{ excerpt: "report archive body" }],
+				},
+			],
+			mapping: [
+				{
+					number: 1,
+					source,
+					method: "minsync",
+					content: "report archive body",
+					evidenceRefs: [{ method: "minsync", source, excerpt: "report archive body" }],
+				},
+			],
+			warnings: [],
+		});
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: root,
+			datasources: { github: true },
+		});
+		const before = evidenceFor(lite.getMemorySchema(), response.sessionId, undefined, { connectors });
+		expect(before.results[0]?.chunks[0]).toMatchObject({
+			source,
+			sourceVersion: {
+				kind: "local-archive",
+				connector: "github",
+				instanceId: "default",
+				recordId: "issue-1",
+			},
+			verification: { status: "local-copy-match" },
+		});
+
+		writeChunks("changed report archive body");
+		const after = evidenceFor(lite.getMemorySchema(), response.sessionId, undefined, { connectors });
 		expect(after.results[0]?.chunks[0]).toMatchObject({ verification: { status: "modified" } });
 	});
 });

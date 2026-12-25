@@ -229,7 +229,7 @@ function archivePathFromConfig(configPath?: string): string | undefined {
 	}
 }
 
-function resolveNotcrawlDbPath(options?: NotcrawlOptions): string {
+export function resolveNotcrawlDbPath(options?: Pick<NotcrawlOptions, "databasePath" | "configPath">): string {
 	const configured = options?.databasePath;
 	if (configured !== undefined && configured.length > 0) {
 		return expandHome(configured);

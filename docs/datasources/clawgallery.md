@@ -5,7 +5,7 @@ description: "Search local screenshots and photos by caption and visual meaning 
 
 # ClawGallery
 
-The `clawgallery` datasource searches local screenshots and photos through the external `clawgallery` CLI. Captions, index state, and vector search all live in clawgallery; AutoRAG never reads `images.jsonl` or `vdr.sqlite3`, and never triggers captioning or renaming.
+The `clawgallery` datasource searches local screenshots and photos through the external `clawgallery` CLI. Captions, index state, and vector search all live in clawgallery; AutoRAG never triggers captioning or renaming. Provenance checks read `images.jsonl` and `captions.jsonl` read-only and never read `vdr.sqlite3`.
 
 ## Prerequisites
 
@@ -55,6 +55,7 @@ autorag refresh --method datasources
 - Refresh runs `clawgallery bootstrap` (incremental: it reports `indexed`, `skipped`, and `pruned`), then, when `syncVisual` is true, `clawgallery vdr sync --backend <backend>`. A failed visual sync is a warning, not a failure: the existing search index stays available.
 - AutoRAG stores no image text itself; the CLI owns captions, V-SPLADE sparse vectors, and VDR dense vectors.
 - Sources are `/screenshots/<instance>/images/<image-id>` (the source kind is `screenshots`, not the connection id). Result metadata carries `imageId`, `path`, `title`, and `caption` when the CLI reports them.
+- Provenance verification compares a cited image with the latest active record in `images.jsonl` and its current caption in `captions.jsonl` (`title` then `description`, or the image path when uncaptioned).
 
 ## Search behavior
 

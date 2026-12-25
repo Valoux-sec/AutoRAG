@@ -7,6 +7,7 @@ export {
 	WOMBAT_AGENTS,
 	type WombatAgentSpec,
 	type WombatDetectedAgent,
+	wombatCatalogPath,
 	wombatMirrorDir,
 } from "./agents.ts";
 export { findWombatBinary } from "./binary.ts";

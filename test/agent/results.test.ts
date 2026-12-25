@@ -185,6 +185,32 @@ describe("reportSchema (input contract of `autorag report` / the MCP report tool
 		expect(Value.Check(reportSchema, { ...report, results: [{ ...report.results[0], number: 1.5 }] })).toBe(false);
 	});
 
+	it("accepts connector source versions and rejects empty connector fields", () => {
+		const report = validReport();
+		const base = { method: "github", source: "/github/default/chunks/issue-1", content: "snippet text" };
+		const withVersion = (sourceVersion: unknown) =>
+			Value.Check(reportSchema, {
+				...report,
+				mapping: [{ ...report.mapping[0], evidenceRefs: [{ ...base, sourceVersion }] }],
+			});
+		const archive = {
+			kind: "local-archive",
+			connector: "github",
+			instanceId: "default",
+			recordId: "issue-1",
+			sha256: "a".repeat(64),
+		};
+
+		expect(withVersion(archive)).toBe(true);
+		expect(withVersion({ ...archive, connector: "" })).toBe(false);
+		expect(withVersion({ ...archive, instanceId: "" })).toBe(false);
+		expect(withVersion({ ...archive, recordId: "" })).toBe(false);
+		const server = { kind: "server-source", connector: "lark", instanceId: "default" };
+		expect(withVersion(server)).toBe(true);
+		expect(withVersion({ ...server, connector: "" })).toBe(false);
+		expect(withVersion({ ...server, instanceId: "" })).toBe(false);
+	});
+
 	it("rejects an evidence ref missing its method or source", () => {
 		const report = validReport();
 		expect(
