@@ -1,13 +1,8 @@
 import { createHash } from "node:crypto";
-import { closeSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, posix, win32 } from "node:path";
 import { createPathExclusionMatcher } from "../filesystem/path-exclusions.ts";
 
-/**
- * Phase 1 of #2443: provenance for local filesystem sources. A source version
- * is captured when evidence is collected and re-checked when the evidence is
- * reused in a later turn or conversation.
- */
 export interface LocalFileSourceVersion {
 	readonly kind: "local-file";
 	/** File identity token at capture time: `${size}:${mtimeMs}`. */
@@ -16,11 +11,64 @@ export interface LocalFileSourceVersion {
 	readonly sha256: string;
 }
 
-export type SourceVersion = LocalFileSourceVersion;
+export interface LocalArchiveSourceVersion {
+	readonly kind: "local-archive";
+	readonly connector: string;
+	readonly instanceId: string;
+	readonly recordId: string;
+	readonly sha256: string;
+}
 
-export type SourceCheckStatus = "unchanged" | "modified" | "deleted" | "access-denied" | "unverifiable";
+export interface ServerSourceVersion {
+	readonly kind: "server-source";
+	readonly connector: string;
+	readonly instanceId: string;
+}
 
-export type SourceCheckReason = "excluded" | "outside-search-scope" | "permission-denied" | "not-a-regular-file";
+export type SourceVersion = LocalFileSourceVersion | LocalArchiveSourceVersion | ServerSourceVersion;
+
+type ConnectorSourceKind = "local-archive" | "server-source";
+
+export interface ConnectorSourceRef {
+	readonly kind: ConnectorSourceKind;
+	readonly connector: string;
+	readonly instanceId: string;
+	readonly recordId?: string;
+}
+
+export type ConnectorArchiveRead =
+	| { readonly status: "found"; readonly content: string }
+	| { readonly status: "missing" }
+	| { readonly status: "access-denied" }
+	| { readonly status: "unavailable" };
+
+export interface ConnectorSourceResolver {
+	classify(source: string): ConnectorSourceRef | undefined;
+	supportsLocalArchive(connector: string, instanceId: string): boolean;
+	readLocalRecord(ref: {
+		readonly connector: string;
+		readonly instanceId: string;
+		readonly recordId: string;
+	}): ConnectorArchiveRead;
+}
+
+export type SourceCheckStatus =
+	| "unchanged"
+	| "local-copy-match"
+	| "modified"
+	| "deleted"
+	| "access-denied"
+	| "server-source"
+	| "unverifiable";
+
+export type SourceCheckReason =
+	| "excluded"
+	| "outside-search-scope"
+	| "permission-denied"
+	| "not-a-regular-file"
+	| "missing-source-version"
+	| "archive-unavailable"
+	| "archive-not-supported";
 
 export interface SourceVerification {
 	readonly status: SourceCheckStatus;
@@ -38,6 +86,7 @@ export interface SourceScope {
 export interface SourceProbeOptions {
 	readonly scope?: SourceScope;
 	readonly now?: () => number;
+	readonly connectors?: ConnectorSourceResolver;
 }
 
 export interface SourceCaptureCacheEntry {
@@ -53,6 +102,10 @@ const GLOB_PATTERN = /[*?[]/u;
 const HASH_CHUNK_BYTES = 64 * 1024;
 const PLATFORM_PATHS = process.platform === "win32" ? win32 : posix;
 
+function isNonEmptyString(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0;
+}
+
 export function isLocalFileSourceVersion(value: unknown): value is LocalFileSourceVersion {
 	if (typeof value !== "object" || value === null) return false;
 	const candidate = value as Record<string, unknown>;
@@ -65,19 +118,87 @@ export function isLocalFileSourceVersion(value: unknown): value is LocalFileSour
 	);
 }
 
-export function sourceCheckStatusLabel(status: SourceCheckStatus): string {
+function isLocalArchiveSourceVersion(value: unknown): value is LocalArchiveSourceVersion {
+	if (typeof value !== "object" || value === null) return false;
+	const candidate = value as Record<string, unknown>;
+	return (
+		candidate.kind === "local-archive" &&
+		isNonEmptyString(candidate.connector) &&
+		isNonEmptyString(candidate.instanceId) &&
+		isNonEmptyString(candidate.recordId) &&
+		typeof candidate.sha256 === "string" &&
+		SHA256_PATTERN.test(candidate.sha256)
+	);
+}
+
+function isServerSourceVersion(value: unknown): value is ServerSourceVersion {
+	if (typeof value !== "object" || value === null) return false;
+	const candidate = value as Record<string, unknown>;
+	return (
+		candidate.kind === "server-source" &&
+		isNonEmptyString(candidate.connector) &&
+		isNonEmptyString(candidate.instanceId)
+	);
+}
+
+export function normalizeSourceVersion(value: unknown): SourceVersion | undefined {
+	if (isLocalFileSourceVersion(value)) {
+		return { kind: "local-file", version: value.version, sha256: value.sha256 };
+	}
+	if (isLocalArchiveSourceVersion(value)) {
+		return {
+			kind: "local-archive",
+			connector: value.connector,
+			instanceId: value.instanceId,
+			recordId: value.recordId,
+			sha256: value.sha256,
+		};
+	}
+	if (isServerSourceVersion(value)) {
+		return { kind: "server-source", connector: value.connector, instanceId: value.instanceId };
+	}
+	return undefined;
+}
+
+export function sourceVersionIdentity(version: SourceVersion | undefined): string {
+	if (version === undefined) return "";
+	switch (version.kind) {
+		case "local-file":
+			return `local-file\0${version.version}\0${version.sha256}`;
+		case "local-archive":
+			return `local-archive\0${version.connector}\0${version.instanceId}\0${version.recordId}\0${version.sha256}`;
+		case "server-source":
+			return `server-source\0${version.connector}\0${version.instanceId}`;
+	}
+}
+
+export function sourceVersionEquals(a: SourceVersion | undefined, b: SourceVersion | undefined): boolean {
+	return sourceVersionIdentity(a) === sourceVersionIdentity(b);
+}
+
+export function sourceCheckStatusLabel(status: SourceCheckStatus, reason?: SourceCheckReason): string {
 	switch (status) {
 		case "unchanged":
 			return "unchanged";
+		case "local-copy-match":
+			return "local copy match";
 		case "modified":
 			return "modified";
 		case "deleted":
 			return "deleted";
 		case "access-denied":
 			return "access denied";
+		case "server-source":
+			return "server source (not checked locally)";
 		case "unverifiable":
+			if (reason === "archive-unavailable") return "unverifiable (local archive unavailable)";
+			if (reason === "archive-not-supported") return "unverifiable (local archive not supported)";
 			return "unverifiable (no recorded version)";
 	}
+}
+
+export function isVerifiedSourceStatus(status: SourceCheckStatus): boolean {
+	return status === "unchanged" || status === "local-copy-match";
 }
 
 function isLocalPath(source: string): boolean {
@@ -131,12 +252,6 @@ function scopeBlockReason(
 	return undefined;
 }
 
-/** True when a source is an absolute local path inside the configured search scope and not excluded. */
-export function isLocalSourceInScope(source: string, scope?: SourceScope): boolean {
-	if (!isLocalPath(source)) return false;
-	return scopeBlockReason(source, scope) === undefined;
-}
-
 function fileSystemErrorCode(error: unknown): string | undefined {
 	if (typeof error !== "object" || error === null) return undefined;
 	const code = (error as { readonly code?: unknown }).code;
@@ -152,6 +267,10 @@ function statusFromError(error: unknown): SourceCheckStatus {
 
 function sourceVersionToken(size: number, mtimeMs: number): string {
 	return `${size}:${mtimeMs}`;
+}
+
+function sha256Text(value: string): string {
+	return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
 type HashFileResult = { readonly sha256: string } | { readonly status: SourceCheckStatus };
@@ -210,14 +329,108 @@ export function captureLocalSourceVersion(
 	return sourceVersion;
 }
 
+export interface CaptureSourceVersionOptions {
+	readonly connectors?: ConnectorSourceResolver;
+	readonly cache?: SourceCaptureCache;
+}
+
+function readConnectorRecord(
+	connectors: ConnectorSourceResolver,
+	connector: string,
+	instanceId: string,
+	recordId: string,
+): ConnectorArchiveRead {
+	try {
+		return connectors.readLocalRecord({ connector, instanceId, recordId });
+	} catch {
+		return { status: "unavailable" };
+	}
+}
+
+export function captureSourceVersion(
+	source: string,
+	options: CaptureSourceVersionOptions = {},
+): SourceVersion | undefined {
+	const local = captureLocalSourceVersion(source, options.cache);
+	if (local !== undefined) return local;
+	const connectors = options.connectors;
+	const classified = connectors?.classify(source);
+	if (connectors === undefined || classified === undefined) return undefined;
+	if (classified.kind === "server-source") {
+		return { kind: "server-source", connector: classified.connector, instanceId: classified.instanceId };
+	}
+	const recordId = classified.recordId;
+	if (recordId === undefined) return undefined;
+	if (!connectors.supportsLocalArchive(classified.connector, classified.instanceId)) return undefined;
+	const read = readConnectorRecord(connectors, classified.connector, classified.instanceId, recordId);
+	if (read.status !== "found") return undefined;
+	return {
+		kind: "local-archive",
+		connector: classified.connector,
+		instanceId: classified.instanceId,
+		recordId,
+		sha256: sha256Text(read.content),
+	};
+}
+
+function verifyConnectorVersion(
+	stored: LocalArchiveSourceVersion | ServerSourceVersion,
+	connectors: ConnectorSourceResolver | undefined,
+	now: () => number,
+	onRead: () => void,
+): SourceVerification {
+	if (stored.kind === "server-source") return { status: "server-source", checkedAt: now() };
+	if (connectors === undefined) {
+		return { status: "unverifiable", checkedAt: now(), reason: "archive-unavailable" };
+	}
+	onRead();
+	const read = readConnectorRecord(connectors, stored.connector, stored.instanceId, stored.recordId);
+	switch (read.status) {
+		case "found": {
+			const sha256 = sha256Text(read.content);
+			if (sha256 === stored.sha256) {
+				return { status: "local-copy-match", checkedAt: now(), currentSha256: sha256 };
+			}
+			return { status: "modified", checkedAt: now(), currentSha256: sha256 };
+		}
+		case "missing":
+			return { status: "deleted", checkedAt: now() };
+		case "access-denied":
+			return { status: "access-denied", checkedAt: now(), reason: "permission-denied" };
+		case "unavailable":
+			return { status: "unverifiable", checkedAt: now(), reason: "archive-unavailable" };
+	}
+}
+
+function verifyUnversionedConnector(
+	classified: ConnectorSourceRef,
+	connectors: ConnectorSourceResolver,
+	now: () => number,
+): SourceVerification {
+	if (classified.kind === "server-source") return { status: "server-source", checkedAt: now() };
+	if (!connectors.supportsLocalArchive(classified.connector, classified.instanceId)) {
+		return { status: "unverifiable", checkedAt: now(), reason: "archive-not-supported" };
+	}
+	return { status: "unverifiable", checkedAt: now(), reason: "missing-source-version" };
+}
+
 function verifyUncached(
 	source: string,
-	stored: LocalFileSourceVersion | undefined,
+	stored: SourceVersion | undefined,
 	options: SourceProbeOptions,
 	onRead: () => void,
 ): SourceVerification | undefined {
 	const now = options.now ?? Date.now;
-	if (stored === undefined) {
+	const connectors = options.connectors;
+	if (stored !== undefined && (stored.kind === "local-archive" || stored.kind === "server-source")) {
+		return verifyConnectorVersion(stored, connectors, now, onRead);
+	}
+	const localStored = stored?.kind === "local-file" ? stored : undefined;
+	if (localStored === undefined) {
+		const classified = connectors?.classify(source);
+		if (classified !== undefined && connectors !== undefined && !(isLocalPath(source) && existsSync(source))) {
+			return verifyUnversionedConnector(classified, connectors, now);
+		}
 		if (!isLocalPath(source)) return undefined;
 		if (scopeBlockReason(source, options.scope) !== undefined) return undefined;
 		return { status: "unverifiable", checkedAt: now() };
@@ -247,17 +460,12 @@ function verifyUncached(
 			...(hashed.status === "access-denied" ? { reason: "permission-denied" as const } : {}),
 		};
 	}
-	if (hashed.sha256 === stored.sha256) {
+	if (hashed.sha256 === localStored.sha256) {
 		return { status: "unchanged", checkedAt: now(), currentVersion, currentSha256: hashed.sha256 };
 	}
 	return { status: "modified", checkedAt: now(), currentVersion, currentSha256: hashed.sha256 };
 }
 
-/**
- * Verify reused local evidence against its captured version. One instance
- * checks each distinct (source, stored version) pair once, so repeated
- * citations of the same source read the file once.
- */
 export class SourceVerifier {
 	private readonly options: SourceProbeOptions;
 	private readonly cache = new Map<string, SourceVerification | undefined>();
@@ -267,13 +475,12 @@ export class SourceVerifier {
 		this.options = options;
 	}
 
-	/** Number of file content reads performed by this verifier. */
 	get reads(): number {
 		return this.readCount;
 	}
 
 	verify(source: string, stored: SourceVersion | undefined): SourceVerification | undefined {
-		const key = `${source.normalize("NFC")}\0${stored?.kind ?? ""}\0${stored?.version ?? ""}\0${stored?.sha256 ?? ""}`;
+		const key = `${source.normalize("NFC")}\0${sourceVersionIdentity(stored)}`;
 		if (this.cache.has(key)) return this.cache.get(key);
 		const verification = verifyUncached(source, stored, this.options, () => {
 			this.readCount += 1;

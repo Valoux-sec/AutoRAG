@@ -1,5 +1,9 @@
 import { normalizeSessionEvidenceRef, type RetrievalMemory, type SessionEvidenceRef } from "../memory/memory.ts";
-import { captureLocalSourceVersion, type SourceCaptureCache } from "../retrieval/source-provenance.ts";
+import {
+	type ConnectorSourceResolver,
+	captureSourceVersion,
+	type SourceCaptureCache,
+} from "../retrieval/source-provenance.ts";
 import type { RetrievalResult } from "../retrieval/types.ts";
 import type { Revision } from "./answer-revision.ts";
 import { assertResultsMappingOneToOne, formatCitationList, stripUnresolvedCitations } from "./citations.ts";
@@ -327,8 +331,8 @@ export function createEmptySearchDocumentsResponse(
 }
 
 export interface NormalizeEntryEvidenceRefsOptions {
-	/** Fresh evidence ingestion (report/memory collection) captures local source provenance. */
 	readonly captureSourceVersions?: boolean;
+	readonly connectorProvenance?: ConnectorSourceResolver;
 	readonly sourceCaptureCache?: SourceCaptureCache;
 }
 
@@ -348,7 +352,10 @@ export function normalizeEntryEvidenceRefs(
 		const sourceVersion =
 			ref.sourceVersion ??
 			(options.captureSourceVersions === true
-				? captureLocalSourceVersion(ref.source, options.sourceCaptureCache)
+				? captureSourceVersion(ref.source, {
+						...(options.connectorProvenance !== undefined ? { connectors: options.connectorProvenance } : {}),
+						...(options.sourceCaptureCache !== undefined ? { cache: options.sourceCaptureCache } : {}),
+					})
 				: undefined);
 		return normalizeSessionEvidenceRef({
 			method: ref.method,
@@ -386,8 +393,8 @@ export function recordStructuredResultsSession(
 	options: {
 		/** Skip the retrieval-memory write. */
 		readonly isolateMemory?: boolean;
-		/** Capture local source provenance for fresh report/structured-result ingestion. */
 		readonly captureSourceVersions?: boolean;
+		readonly connectorProvenance?: ConnectorSourceResolver;
 	} = {},
 ): SearchDocumentsResponse {
 	assertResultsMappingOneToOne("results", details.results, details.mapping);
@@ -397,6 +404,7 @@ export function recordStructuredResultsSession(
 	for (const entry of details.mapping) {
 		const evidenceRefs = normalizeEntryEvidenceRefs(entry, {
 			...(options.captureSourceVersions === true ? { captureSourceVersions: true } : {}),
+			...(options.connectorProvenance !== undefined ? { connectorProvenance: options.connectorProvenance } : {}),
 			sourceCaptureCache,
 		});
 		const emittedResult = details.results.find((result) => result.number === entry.number);

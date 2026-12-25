@@ -196,8 +196,7 @@ export class ConnectorDatasourceSkill implements DatasourceSkill {
 		for (const chunk of this.store.chunks()) {
 			const used = perDoc.get(chunk.docId) ?? 0;
 			if (used >= maxPerSource) continue;
-			const hierarchy = chunk.hierarchy.length > 0 ? chunk.hierarchy : [chunk.docId];
-			const source = `${datasourceSourcePath(this.definition.skillName, this.instanceId)}/${hierarchy.join("/")}`;
+			const source = datasourceSourcePath(this.definition.skillName, this.instanceId, chunk.chunkId);
 			if (!matchesDatasourceScope(source, options?.scope)) continue;
 			const matched = matchLinesInText(
 				chunk.content,

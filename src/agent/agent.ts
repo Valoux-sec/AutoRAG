@@ -143,7 +143,13 @@ import {
 } from "../retrieval/scope.ts";
 import { type DatasourceCatalogEntry, derivedDatasourceIds } from "../retrieval/selection.ts";
 import { describeRetrievalError } from "../retrieval/skip.ts";
-import { type SourceCheckStatus, SourceVerifier, sourceCheckStatusLabel } from "../retrieval/source-provenance.ts";
+import {
+	type ConnectorSourceResolver,
+	isVerifiedSourceStatus,
+	type SourceCheckStatus,
+	SourceVerifier,
+	sourceCheckStatusLabel,
+} from "../retrieval/source-provenance.ts";
 import { parseTimeWindow, type TimeWindow } from "../retrieval/time-window.ts";
 import type {
 	RetrievalDiagnostic,
@@ -945,6 +951,7 @@ export interface AutoRAGAgentOptions {
 	/** Parsed-mirror refresh limits and retry tuning. See {@link AutoRAGRefreshLimits}. */
 	refresh?: AutoRAGRefreshLimits;
 	datasourceSkills?: readonly DatasourceSkill[];
+	connectorProvenance?: ConnectorSourceResolver;
 	pastChatsMemory?: SessionMemoryService | SessionMemoryAgentConfig | false;
 	/**
 	 * Retry/backoff for datasource `index()` during refresh: 2 retries with
@@ -1200,6 +1207,7 @@ export class AutoRAGAgent {
 	private readonly lightfindOptions: Omit<LightFindClientOptions, "root" | "folders"> | false | undefined;
 	private lightfindClient: LightFindClient | undefined;
 	private readonly datasourceSkills: readonly DatasourceSkill[];
+	private readonly connectorProvenance: ConnectorSourceResolver | undefined;
 	/** Filters each connection offered the last time they were read, for the tool descriptions. */
 	private readonly searchFilterCache = new Map<string, readonly SearchFilterSpec[]>();
 	private readonly datasourceRetry: DatasourceRetryOptions;
@@ -1333,6 +1341,8 @@ export class AutoRAGAgent {
 		this.piExtensionFlags = options.piExtensionFlags;
 		this.telegram = options.telegram === true;
 		this.datasourceSkills = options.datasourceSkills ?? [];
+		this.connectorProvenance = options.connectorProvenance;
+		this.evidenceLedger.setConnectorProvenance(this.connectorProvenance);
 		this.datasourceRetry = options.datasourceRetry ?? {};
 		this.datasourceVirtualScopePrefixes = this.datasourceSkills.map((skill) =>
 			normalizeVirtualPath(`/${skill.describe().name}`),
@@ -2006,7 +2016,7 @@ export class AutoRAGAgent {
 					reusedSourceDiagnostic(
 						issue.status,
 						"memory",
-						`Memory omitted a reused excerpt from ${issue.source} because its local source is ${sourceCheckStatusLabel(issue.status)}. It is not shown as current evidence.`,
+						`Memory omitted a reused excerpt from ${issue.source} because its source is ${sourceCheckStatusLabel(issue.status, issue.reason)}. It is not shown as current evidence.`,
 					),
 				);
 			}
@@ -2110,7 +2120,10 @@ export class AutoRAGAgent {
 	private memoryContextOptions(): MemoryContextOptions {
 		const whereFound = this.evidenceAttribution(this.listDatasources());
 		const insightSources = new Set(this.listDatasources().map((entry) => entry.datasourceId));
-		const verifier = new SourceVerifier({ scope: this.localSourceScope() });
+		const verifier = new SourceVerifier({
+			scope: this.localSourceScope(),
+			...(this.connectorProvenance !== undefined ? { connectors: this.connectorProvenance } : {}),
+		});
 		return {
 			conversationId: this.conversationId,
 			isVisible: (record) => whereFound(record) !== undefined,
@@ -2121,11 +2134,7 @@ export class AutoRAGAgent {
 						!method.startsWith("search_datasource_") ||
 						[...insightSources].some((id) => method.includes(id.replace(/[^a-zA-Z0-9]+/gu, "_"))),
 				),
-			verifySource: (record) => {
-				const origin = whereFound({ source: record.source, method: record.method });
-				if (origin !== "local files" && record.sourceVersion === undefined) return undefined;
-				return verifier.verify(record.source, record.sourceVersion);
-			},
+			verifySource: (record) => verifier.verify(record.source, record.sourceVersion),
 			...(this.memoryEmbedder !== undefined ? { embedder: this.memoryEmbedder } : {}),
 			vectorStorePath: this.memoryVectorPath,
 		};
@@ -2720,18 +2729,18 @@ export class AutoRAGAgent {
 			.flatMap((entry) => entry.evidenceRefs)
 			.filter((ref) => reusedSources.has(ref.source.normalize("NFC")));
 		if (refs.length === 0) return;
-		const whereFound = this.evidenceAttribution(this.listDatasources());
-		const verifier = new SourceVerifier({ scope: this.localSourceScope() });
+		const verifier = new SourceVerifier({
+			scope: this.localSourceScope(),
+			...(this.connectorProvenance !== undefined ? { connectors: this.connectorProvenance } : {}),
+		});
 		const reported = new Set<string>();
 		for (const ref of refs) {
-			const origin = whereFound({ source: ref.source, method: ref.method });
-			if (origin !== "local files" && ref.sourceVersion === undefined) continue;
 			const verification = verifier.verify(ref.source, ref.sourceVersion);
-			if (verification === undefined || verification.status === "unchanged") continue;
+			if (verification === undefined || isVerifiedSourceStatus(verification.status)) continue;
 			const key = `${ref.source.normalize("NFC")}\0${verification.status}`;
 			if (reported.has(key)) continue;
 			reported.add(key);
-			const message = `Reused citation from ${ref.source} could not be verified: the local source is ${sourceCheckStatusLabel(verification.status)}. The original answer and citation were kept.`;
+			const message = `Reused citation from ${ref.source} could not be verified: the source is ${sourceCheckStatusLabel(verification.status, verification.reason)}. The original answer and citation were kept.`;
 			if (
 				this.routingDiagnostics.some(
 					(diagnostic) =>

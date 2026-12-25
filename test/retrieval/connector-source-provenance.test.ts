@@ -1,0 +1,509 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createConnectorProvenanceResolver } from "../../src/datasource/connector-source-provenance.ts";
+import { captureSourceVersion, SourceVerifier, sourceCheckStatusLabel } from "../../src/retrieval/source-provenance.ts";
+
+let root: string;
+let workspace: string;
+let vault: string;
+
+beforeEach(() => {
+	root = mkdtempSync(join(tmpdir(), "autorag-connector-provenance-"));
+	workspace = join(root, "workspace");
+	vault = join(root, "vault");
+	mkdirSync(workspace, { recursive: true });
+	mkdirSync(vault, { recursive: true });
+});
+
+afterEach(() => {
+	rmSync(root, { recursive: true, force: true });
+});
+
+function sha256(content: string): string {
+	return createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+function writeChunkStore(
+	skill: string,
+	instance: string,
+	chunks: readonly { chunkId: string; content: string }[],
+): void {
+	const dir = join(workspace, ".autorag", "datasources", skill, instance);
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(
+		join(dir, "chunks.json"),
+		JSON.stringify({
+			version: 1,
+			skill,
+			instance,
+			updatedAt: 1,
+			chunks: chunks.map((chunk) => ({
+				chunkId: chunk.chunkId,
+				docId: "doc-1",
+				hierarchy: [],
+				content: chunk.content,
+				metadata: {},
+			})),
+		}),
+	);
+}
+
+describe("connector source provenance", () => {
+	it("captures and verifies a chunk-store record by ID", () => {
+		writeChunkStore("github", "default", [{ chunkId: "issue-1", content: "alpha" }]);
+		const connectors = createConnectorProvenanceResolver({ workspaceRoot: workspace, datasources: { github: true } });
+		const source = "/github/default/chunks/issue-1";
+		const stored = captureSourceVersion(source, { connectors });
+
+		expect(stored).toEqual({
+			kind: "local-archive",
+			connector: "github",
+			instanceId: "default",
+			recordId: "issue-1",
+			sha256: sha256("alpha"),
+		});
+		const verifier = new SourceVerifier({ connectors });
+		expect(verifier.verify(source, stored)).toMatchObject({
+			status: "local-copy-match",
+			currentSha256: sha256("alpha"),
+		});
+		expect(verifier.verify(source, stored)?.status).toBe("local-copy-match");
+		expect(verifier.reads).toBe(1);
+		expect(sourceCheckStatusLabel("local-copy-match")).toBe("local copy match");
+
+		writeChunkStore("github", "default", [{ chunkId: "issue-1", content: "beta" }]);
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "modified",
+			currentSha256: sha256("beta"),
+		});
+
+		writeChunkStore("github", "default", []);
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({ status: "deleted" });
+
+		rmSync(join(workspace, ".autorag"), { recursive: true, force: true });
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "unverifiable",
+			reason: "archive-unavailable",
+		});
+		expect(sourceCheckStatusLabel("unverifiable", "archive-unavailable")).toBe(
+			"unverifiable (local archive unavailable)",
+		);
+	});
+
+	it("keeps version-less archive records unverified and marks unsupported archives", () => {
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: { github: true, wombat: true },
+		});
+		expect(new SourceVerifier({ connectors }).verify("/github/default/chunks/missing", undefined)).toMatchObject({
+			status: "unverifiable",
+			reason: "missing-source-version",
+		});
+		expect(sourceCheckStatusLabel("unverifiable", "missing-source-version")).toBe(
+			"unverifiable (no recorded version)",
+		);
+
+		const wombat = "/wombat/default/chunks/c1";
+		expect(captureSourceVersion(wombat, { connectors })).toBeUndefined();
+		expect(new SourceVerifier({ connectors }).verify(wombat, undefined)).toMatchObject({
+			status: "unverifiable",
+			reason: "archive-not-supported",
+		});
+		expect(sourceCheckStatusLabel("unverifiable", "archive-not-supported")).toBe(
+			"unverifiable (local archive not supported)",
+		);
+
+		const aliased = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: {
+				first: { type: "clawgallery" },
+				second: { type: "clawgallery" },
+			},
+		});
+		const secondGallery = "/screenshots/second/images/photo.png";
+		expect(captureSourceVersion(secondGallery, { connectors: aliased })).toBeUndefined();
+		expect(new SourceVerifier({ connectors: aliased }).verify(secondGallery, undefined)).toMatchObject({
+			status: "unverifiable",
+			reason: "archive-not-supported",
+		});
+	});
+
+	it("distinguishes a server-source connector", () => {
+		const connectors = createConnectorProvenanceResolver({ workspaceRoot: workspace, datasources: { lark: true } });
+		const source = "/lark/default/messages/msg-1";
+		const stored = captureSourceVersion(source, { connectors });
+
+		expect(stored).toEqual({ kind: "server-source", connector: "lark", instanceId: "default" });
+		const verifier = new SourceVerifier({ connectors });
+		expect(verifier.verify(source, stored)).toMatchObject({ status: "server-source" });
+		expect(verifier.verify(source, undefined)).toMatchObject({ status: "server-source" });
+		expect(verifier.reads).toBe(0);
+		expect(sourceCheckStatusLabel("server-source")).toBe("server source (not checked locally)");
+	});
+
+	it("compares chat archive messages by event ID and reports edits and deletions", () => {
+		const dbPath = join(root, "telecrawl.db");
+		const db = new DatabaseSync(dbPath);
+		db.exec(`
+			CREATE TABLE messages (
+				event_id TEXT PRIMARY KEY, chat_jid TEXT, chat_name TEXT, sender_name TEXT,
+				ts REAL, text TEXT, deleted_at INTEGER DEFAULT 0
+			);
+			INSERT INTO messages (event_id, chat_jid, chat_name, sender_name, ts, text)
+			VALUES ('evt-1', 'chat-1', 'Ops', 'Alex', 1760000000, 'first');
+		`);
+		db.close();
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: { telegram: { connector: { databasePath: dbPath } } },
+		});
+		const source = "/telegram/default/chunks/evt-1";
+		const stored = captureSourceVersion(source, { connectors });
+
+		expect(stored).toMatchObject({
+			kind: "local-archive",
+			connector: "telegram",
+			instanceId: "default",
+			recordId: "evt-1",
+			sha256: sha256("first"),
+		});
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "local-copy-match",
+		});
+
+		const edit = new DatabaseSync(dbPath);
+		edit.prepare("UPDATE messages SET text = ? WHERE event_id = ?").run("changed", "evt-1");
+		edit.close();
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "modified",
+			currentSha256: sha256("changed"),
+		});
+
+		const remove = new DatabaseSync(dbPath);
+		remove.prepare("UPDATE messages SET deleted_at = 1 WHERE event_id = ?").run("evt-1");
+		remove.close();
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({ status: "deleted" });
+	});
+
+	it("locates Slack messages by channel and timestamp chunk ID", () => {
+		const dbPath = join(root, "slacrawl.db");
+		const db = new DatabaseSync(dbPath);
+		db.exec(`
+			CREATE TABLE channels (id TEXT, name TEXT, workspace_id TEXT);
+			CREATE TABLE users (id TEXT, real_name TEXT, name TEXT);
+			CREATE TABLE messages (
+				workspace_id TEXT, channel_id TEXT, ts TEXT, user_id TEXT,
+				text TEXT, normalized_text TEXT, deleted_ts TEXT
+			);
+			INSERT INTO channels VALUES ('C1', 'general', 'W1');
+			INSERT INTO users VALUES ('U1', 'Alex', 'alex');
+			INSERT INTO messages VALUES ('W1', 'C1', '1700000000.000100', 'U1', 'hello', '', '');
+		`);
+		db.close();
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: { slack: { connector: { databasePath: dbPath } } },
+		});
+		const source = "/slack/default/chunks/C1-1700000000-000100";
+		const stored = captureSourceVersion(source, { connectors });
+
+		expect(stored).toMatchObject({
+			kind: "local-archive",
+			connector: "slack",
+			recordId: "C1-1700000000-000100",
+			sha256: sha256("hello"),
+		});
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "local-copy-match",
+		});
+	});
+
+	it("compares Notion pages by page ID", () => {
+		const dbPath = join(root, "notcrawl.db");
+		const db = new DatabaseSync(dbPath);
+		db.exec(`
+			CREATE TABLE pages (id TEXT PRIMARY KEY, title TEXT, url TEXT, last_edited_time INTEGER, alive INTEGER);
+			CREATE TABLE blocks (
+				id TEXT PRIMARY KEY, page_id TEXT, type TEXT, text TEXT, display_order INTEGER, alive INTEGER
+			);
+			INSERT INTO pages VALUES ('pg-1', 'Plan', NULL, 1, 1);
+			INSERT INTO blocks VALUES ('b1', 'pg-1', 'paragraph', 'alpha', 1, 1);
+		`);
+		db.close();
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: { notion: { connector: { databasePath: dbPath } } },
+		});
+		const source = "/notion/default/chunks/pg-1";
+		const stored = captureSourceVersion(source, { connectors });
+
+		expect(stored).toMatchObject({
+			kind: "local-archive",
+			connector: "notion",
+			recordId: "pg-1",
+			sha256: sha256("Plan\nalpha"),
+		});
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "local-copy-match",
+		});
+
+		const edit = new DatabaseSync(dbPath);
+		edit.prepare("UPDATE blocks SET text = ? WHERE id = ?").run("beta", "b1");
+		edit.close();
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "modified",
+			currentSha256: sha256("Plan\nbeta"),
+		});
+
+		const remove = new DatabaseSync(dbPath);
+		remove.prepare("UPDATE pages SET alive = 0 WHERE id = ?").run("pg-1");
+		remove.close();
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({ status: "deleted" });
+	});
+
+	it("compares Obsidian vault notes by document ID and blocks path escapes", () => {
+		mkdirSync(join(vault, "Projects"), { recursive: true });
+		const note = join(vault, "Projects", "Alpha.md");
+		writeFileSync(note, "# Alpha\nfirst");
+		writeFileSync(join(root, "outside.md"), "secret");
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: { obsidian: { connector: { vaultPath: vault } } },
+		});
+		const source = "/obsidian/default/Projects/Alpha.md";
+		const stored = captureSourceVersion(source, { connectors });
+
+		expect(stored).toMatchObject({
+			kind: "local-archive",
+			connector: "obsidian",
+			recordId: "Projects/Alpha.md",
+			sha256: sha256("# Alpha\nfirst"),
+		});
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "local-copy-match",
+		});
+
+		writeFileSync(note, "# Alpha\nsecond");
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({ status: "modified" });
+
+		unlinkSync(note);
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({ status: "deleted" });
+
+		expect(captureSourceVersion("/obsidian/default/%2E%2E/outside.md", { connectors })).toBeUndefined();
+		const traversal = {
+			kind: "local-archive" as const,
+			connector: "obsidian",
+			instanceId: "default",
+			recordId: "../outside.md",
+			sha256: sha256("secret"),
+		};
+		expect(new SourceVerifier({ connectors }).verify(source, traversal)).toMatchObject({
+			status: "unverifiable",
+			reason: "archive-unavailable",
+		});
+	});
+
+	it("compares mailcrawl chunks by chunk ID", () => {
+		const dir = join(root, "mail");
+		mkdirSync(dir, { recursive: true });
+		const dbPath = join(dir, "archive.sqlite");
+		const db = new DatabaseSync(dbPath);
+		db.exec(`
+			CREATE TABLE messages (
+				message_id TEXT PRIMARY KEY, account_id TEXT, mailbox TEXT, provider_key TEXT,
+				thread_id TEXT, subject TEXT, from_address TEXT, to_addresses TEXT, date TEXT
+			);
+			CREATE TABLE chunks (
+				chunk_id TEXT PRIMARY KEY, account_id TEXT, mailbox TEXT, message_id TEXT,
+				thread_id TEXT, section TEXT, ordinal INTEGER, text TEXT
+			);
+			INSERT INTO messages VALUES
+				('m1', 'acct', 'INBOX', 'pk1', 't1', 'Subject', 'a@test', '[]', '2026-01-01');
+			INSERT INTO chunks VALUES
+				('chunk-1', 'acct', 'INBOX', 'm1', 't1', 'latest', 0, 'body');
+		`);
+		db.close();
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: { mailcrawl: { connector: { dataDir: dir } } },
+		});
+		const source = "/mailcrawl/default/chunks/chunk-1";
+		const stored = captureSourceVersion(source, { connectors });
+
+		expect(stored).toMatchObject({
+			kind: "local-archive",
+			connector: "mailcrawl",
+			recordId: "chunk-1",
+			sha256: sha256("body"),
+		});
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "local-copy-match",
+		});
+
+		const remove = new DatabaseSync(dbPath);
+		remove.prepare("DELETE FROM chunks WHERE chunk_id = ?").run("chunk-1");
+		remove.close();
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({ status: "deleted" });
+	});
+
+	it("classifies aliases by registration name and instance", () => {
+		writeChunkStore("work", "work", [{ chunkId: "issue-1", content: "alias body" }]);
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: { work: { type: "github" } },
+		});
+		const source = "/work/work/chunks/issue-1";
+		const stored = captureSourceVersion(source, { connectors });
+
+		expect(stored).toMatchObject({
+			kind: "local-archive",
+			connector: "work",
+			instanceId: "work",
+			recordId: "issue-1",
+			sha256: sha256("alias body"),
+		});
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "local-copy-match",
+		});
+	});
+	it("classifies an encoded Obsidian instance ID", () => {
+		mkdirSync(join(vault, "Projects"), { recursive: true });
+		writeFileSync(join(vault, "Projects", "Alpha.md"), "alpha");
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: { obsidian: { instanceId: "work#1", connector: { vaultPath: vault } } },
+		});
+		const source = "/obsidian/work%231/Projects/Alpha.md";
+		const stored = captureSourceVersion(source, { connectors });
+
+		expect(stored).toMatchObject({
+			kind: "local-archive",
+			connector: "obsidian",
+			instanceId: "work#1",
+			recordId: "Projects/Alpha.md",
+			sha256: sha256("alpha"),
+		});
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "local-copy-match",
+		});
+	});
+
+	it("compares Discord, WhatsApp, Teams, iMessage, and Kakao archives by record ID", () => {
+		const cases = [
+			{
+				name: "discord",
+				dbName: "discord.db",
+				options: (dbPath: string) => ({ databasePath: dbPath }),
+				setup: (db: DatabaseSync) =>
+					db.exec(`
+						CREATE TABLE guilds (id TEXT, name TEXT);
+						CREATE TABLE channels (id TEXT, name TEXT);
+						CREATE TABLE messages (
+							id TEXT PRIMARY KEY, channel_id TEXT, guild_id TEXT, content TEXT,
+							normalized_content TEXT, deleted_at TEXT
+						);
+						INSERT INTO guilds VALUES ('G1', 'Guild');
+						INSERT INTO channels VALUES ('C1', 'general');
+						INSERT INTO messages VALUES ('disc-1', 'C1', 'G1', 'discord body', 'discord body', NULL);
+					`),
+				source: "/discord/default/chunks/disc-1",
+				recordId: "disc-1",
+				content: "discord body",
+			},
+			{
+				name: "whatsapp",
+				dbName: "whatsapp.db",
+				options: (dbPath: string) => ({ databasePath: dbPath }),
+				setup: (db: DatabaseSync) =>
+					db.exec(`
+						CREATE TABLE messages (
+							event_id TEXT PRIMARY KEY, chat_jid TEXT, chat_name TEXT, sender_name TEXT,
+							ts REAL, text TEXT, deleted_at INTEGER
+						);
+						INSERT INTO messages VALUES ('wa-1', 'chat', 'Chat', 'Alex', 1, 'whatsapp body', NULL);
+					`),
+				source: "/whatsapp/default/chunks/wa-1",
+				recordId: "wa-1",
+				content: "whatsapp body",
+			},
+			{
+				name: "teams",
+				dbName: "teams.db",
+				options: (dbPath: string) => ({ databasePath: dbPath }),
+				setup: (db: DatabaseSync) =>
+					db.exec(`
+						CREATE TABLE messages (
+							event_id TEXT PRIMARY KEY, chat_jid TEXT, chat_name TEXT, sender_name TEXT,
+							ts REAL, text TEXT, deleted_at INTEGER, content_type TEXT, account_key TEXT
+						);
+						INSERT INTO messages VALUES
+							('teams-1', 'chat', 'Chat', 'Alex', 1, 'teams body', NULL, 'text/html', 'acct');
+					`),
+				source: "/teams/default/chunks/teams-1",
+				recordId: "teams-1",
+				content: "teams body",
+			},
+			{
+				name: "imessage",
+				dbName: "imessage.db",
+				options: (dbPath: string) => ({ archivePath: dbPath }),
+				setup: (db: DatabaseSync) =>
+					db.exec(`
+						CREATE TABLE messages (
+							source_rowid INTEGER PRIMARY KEY, handle_rowid INTEGER, date INTEGER,
+							date_retracted INTEGER, deleted_at TEXT, text TEXT
+						);
+						CREATE TABLE chat_messages (message_rowid INTEGER, chat_rowid INTEGER, deleted_at TEXT);
+						CREATE TABLE chats (
+							source_rowid INTEGER, display_name TEXT, room_name TEXT, chat_identifier TEXT,
+							guid TEXT, deleted_at TEXT
+						);
+						CREATE TABLE handles (source_rowid INTEGER, deleted_at TEXT);
+						INSERT INTO messages VALUES (42, NULL, 0, 0, NULL, 'imessage body');
+					`),
+				source: "/imessage/default/chunks/42",
+				recordId: "42",
+				content: "imessage body",
+			},
+			{
+				name: "kakao",
+				dbName: "archive.sqlite3",
+				options: (dbPath: string) => ({ workspacePath: dirname(dbPath) }),
+				setup: (db: DatabaseSync) =>
+					db.exec(`
+						CREATE TABLE chunks (
+							chunk_id TEXT PRIMARY KEY, text TEXT, started_at TEXT, chat_id TEXT, chat_name TEXT
+						);
+						INSERT INTO chunks VALUES ('kakao-1', 'kakao body', '2026-01-01', 'chat', 'Chat');
+					`),
+				source: "/kakao/default/chunks/kakao-1",
+				recordId: "kakao-1",
+				content: "kakao body",
+			},
+		] as const;
+		for (const item of cases) {
+			const dbPath = join(root, item.dbName);
+			const db = new DatabaseSync(dbPath);
+			item.setup(db);
+			db.close();
+			const connectors = createConnectorProvenanceResolver({
+				workspaceRoot: workspace,
+				datasources: { [item.name]: { connector: item.options(dbPath) } },
+			});
+			const stored = captureSourceVersion(item.source, { connectors });
+			expect(stored).toMatchObject({
+				kind: "local-archive",
+				connector: item.name,
+				recordId: item.recordId,
+				sha256: sha256(item.content),
+			});
+			expect(new SourceVerifier({ connectors }).verify(item.source, stored)).toMatchObject({
+				status: "local-copy-match",
+			});
+		}
+	});
+});

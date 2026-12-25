@@ -15,6 +15,7 @@ import {
 } from "./agent/search-documents.ts";
 import { buildAgentOptions, type CliConfig, type ResolveConfigInput, resolveConfig } from "./cli/config.ts";
 import type { ConvertAndRelateResult, FileeConvertRequest } from "./convert/index.ts";
+import { createConnectorProvenanceResolver } from "./datasource/connector-source-provenance.ts";
 import type { LightFindSearchRequest, LightFindSearchResult } from "./lightfind/index.ts";
 import type { MemorySchema } from "./memory/memory.ts";
 import { RetrievalMemory } from "./memory/memory.ts";
@@ -42,9 +43,14 @@ export class AutoRAGLite {
 	private readonly agent: AutoRAGAgent;
 	private readonly retrievalEngine: RetrievalEngine;
 	private readonly memory: RetrievalMemory;
+	private readonly connectorProvenance: ReturnType<typeof createConnectorProvenanceResolver>;
 
 	constructor(config: CliConfig) {
 		this.config = config;
+		this.connectorProvenance = createConnectorProvenanceResolver({
+			workspaceRoot: config.workspacePath,
+			datasources: config.datasources,
+		});
 		const agentOptions: Omit<AutoRAGAgentOptions, "model"> = buildAgentOptions(config);
 		this.agent = new AutoRAGAgent(agentOptions);
 		this.retrievalEngine = this.agent.getRetrievalEngine();
@@ -143,6 +149,7 @@ export class AutoRAGLite {
 	): SearchDocumentsResponse {
 		return persistStructuredResultsSession(sessionId, query, details, this.memory, [], {
 			captureSourceVersions: true,
+			connectorProvenance: this.connectorProvenance,
 		});
 	}
 

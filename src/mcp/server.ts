@@ -17,6 +17,7 @@ import { validateReport } from "../cli/commands/report.ts";
 import { readPackageVersion } from "../cli/version.ts";
 import type { ConvertAndRelateResult } from "../convert/index.ts";
 import type { AutoRAGLite } from "../core.ts";
+import { createConnectorProvenanceResolver } from "../datasource/connector-source-provenance.ts";
 import { datasourceSearchToolName } from "../datasource/tool-naming.ts";
 import { type DupeyScanResult, scanWithDupey } from "../dupey/index.ts";
 import {
@@ -985,6 +986,10 @@ export function createAutoRAGMcpServer(lite: AutoRAGLite, options: AutoRAGMcpSer
 			async ({ sessionId, resultNumber }) => {
 				const evidence = evidenceFor(lite.getMemorySchema(), sessionId, resultNumber, {
 					scope: { searchPaths: lite.config.searchPaths, excludePaths: lite.config.excludePaths ?? [] },
+					connectors: createConnectorProvenanceResolver({
+						workspaceRoot: lite.config.workspacePath,
+						datasources: lite.config.datasources,
+					}),
 				});
 				return evidence.results.length === 0
 					? toolError("evidence-not-found", `No evidence found for session ${sessionId}.`, { sessionId })

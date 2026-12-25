@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EvidenceLedger, highestOrdinal, parseLedgerEntries } from "../../src/agent/evidence-ledger.ts";
+import { createConnectorProvenanceResolver } from "../../src/datasource/connector-source-provenance.ts";
 import { normalizeSessionEvidenceRef } from "../../src/memory/memory.ts";
 import type { RetrievalResult } from "../../src/retrieval/types.ts";
 
@@ -347,6 +348,46 @@ describe("EvidenceLedger", () => {
 		expect(same).toBe(id);
 		expect(ledger.reusedSourceKeys().has(file.normalize("NFC"))).toBe(true);
 		expect(ledger.lookup(id, allowLocal)[0]?.sourceVersion).toBeDefined();
+	});
+
+	it("captures connector local-archive and server-source versions across persistence", () => {
+		const workspace = join(root, "workspace");
+		const store = join(workspace, ".autorag", "datasources", "github", "default");
+		mkdirSync(store, { recursive: true });
+		writeFileSync(
+			join(store, "chunks.json"),
+			JSON.stringify({
+				version: 1,
+				skill: "github",
+				instance: "default",
+				updatedAt: 1,
+				chunks: [{ chunkId: "issue-1", docId: "doc-1", hierarchy: [], content: "issue body", metadata: {} }],
+			}),
+		);
+		const ledger = new EvidenceLedger();
+		ledger.setConnectorProvenance(
+			createConnectorProvenanceResolver({
+				workspaceRoot: workspace,
+				datasources: { github: true, lark: true },
+			}),
+		);
+		const archiveId = ledger.registerResult("tool", result("/github/default/chunks/issue-1", "issue body"));
+		const serverId = ledger.registerResult("tool", result("/lark/default/messages/msg-1", "server body"));
+		const archiveVersion = {
+			kind: "local-archive",
+			connector: "github",
+			instanceId: "default",
+			recordId: "issue-1",
+			sha256: createHash("sha256").update("issue body").digest("hex"),
+		};
+		const serverVersion = { kind: "server-source", connector: "lark", instanceId: "default" };
+
+		expect(ledger.lookup(archiveId, allowLocal)[0]?.sourceVersion).toEqual(archiveVersion);
+		expect(ledger.lookup(serverId, allowLocal)[0]?.sourceVersion).toEqual(serverVersion);
+		const saved = parseLedgerEntries(JSON.parse(JSON.stringify({ entries: ledger.takeUnsaved() })));
+		expect(saved.map((entry) => entry.sourceVersion)).toEqual(
+			expect.arrayContaining([archiveVersion, serverVersion]),
+		);
 	});
 
 	it("gives one chunk one id when it is recorded under both Unicode normalization forms of its path", () => {

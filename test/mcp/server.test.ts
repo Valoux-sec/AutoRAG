@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -84,6 +85,8 @@ interface FakeOptions {
 	readonly convertFiles?: (request: unknown, signal?: AbortSignal) => Promise<unknown>;
 	readonly listFileConversions?: (from?: string, signal?: AbortSignal) => Promise<string>;
 	readonly datasources?: readonly unknown[];
+	readonly datasourceConfig?: Readonly<Record<string, unknown>>;
+	readonly memorySchema?: unknown;
 	/** Datasource ids with a registered retrieval method (dynamic tool exposure). */
 	readonly retrievalDatasourceIds?: readonly string[];
 	/** Diagnostics `getRefreshStatus` reports; `autorag.search` merges them into its own (default: none). */
@@ -117,6 +120,7 @@ function fakeLite(options: FakeOptions): {
 			dupey: options.dupey ?? {
 				run: async () => JSON.stringify({ dir: "", files: [], families: [], errors: [] }),
 			},
+			...(options.datasourceConfig !== undefined ? { datasources: options.datasourceConfig } : {}),
 			...(options.filee !== undefined ? { filee: options.filee } : {}),
 		},
 		convertFiles:
@@ -149,6 +153,16 @@ function fakeLite(options: FakeOptions): {
 			}),
 		}),
 		listDatasources: () => options.datasources ?? [datasource],
+		getMemorySchema: () =>
+			options.memorySchema ?? {
+				version: 5,
+				curatedResults: [],
+				evidenceChunks: [],
+				judgedEvidence: [],
+				insights: [],
+				pendingInsightEntries: [],
+				warnings: [],
+			},
 		searchSelected: async (query: string, selection: unknown, retrievalOptions: unknown) => {
 			searchCalls.push({ query, selection, options: retrievalOptions });
 			if (options.searchGate !== undefined) await options.searchGate;
@@ -314,6 +328,71 @@ describe("AutoRAG Lite MCP server", () => {
 		const result = await client.callTool({ name: "autorag.status", arguments: {} });
 		expect(result.isError).not.toBe(true);
 		expect(result.structuredContent).toMatchObject({ state: "success", stale: false });
+		await client.close();
+		await server.close();
+	});
+
+	it("verifies connector evidence in autorag.evidence", async () => {
+		const root = workspace(true);
+		const vault = join(root, "vault");
+		mkdirSync(vault, { recursive: true });
+		const body = "alpha body";
+		writeFileSync(join(vault, "Note.md"), body);
+		const sha256 = createHash("sha256").update(body, "utf8").digest("hex");
+		const { lite } = fakeLite({
+			workspacePath: root,
+			datasourceConfig: { obsidian: { connector: { vaultPath: vault } } },
+			memorySchema: {
+				version: 5,
+				curatedResults: [
+					{
+						resultId: "session-obsidian:1",
+						sessionId: "session-obsidian",
+						number: 1,
+						query: "note",
+						title: "Note",
+						summary: "summary",
+						resultHash: "hash",
+						evidenceIds: ["obsidian:Note.md"],
+						createdAt: 1,
+					},
+				],
+				evidenceChunks: [
+					{
+						stableEvidenceId: "obsidian:Note.md",
+						method: "obsidian-keyword",
+						source: "/obsidian/default/Note.md",
+						content: body,
+						excerptHash: "hash",
+						firstSeenAt: 1,
+						lastSeenAt: 1,
+						sourceVersion: {
+							kind: "local-archive",
+							connector: "obsidian",
+							instanceId: "default",
+							recordId: "Note.md",
+							sha256,
+						},
+					},
+				],
+				judgedEvidence: [],
+				insights: [],
+				pendingInsightEntries: [],
+				warnings: [],
+			},
+		});
+		const { client, server } = await connectedServer(lite);
+		const result = await client.callTool({
+			name: "autorag.evidence",
+			arguments: { sessionId: "session-obsidian" },
+		});
+		expect(result.isError).not.toBe(true);
+		const structured = result.structuredContent as
+			| { results?: Array<{ chunks?: Array<{ verification?: { status?: string } }> }> }
+			| undefined;
+		expect(structured?.results?.[0]?.chunks?.[0]?.verification).toMatchObject({
+			status: "local-copy-match",
+		});
 		await client.close();
 		await server.close();
 	});

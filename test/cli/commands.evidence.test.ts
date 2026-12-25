@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -143,6 +143,110 @@ describe("autorag evidence", () => {
 				status: "modified",
 				currentSha256: createHash("sha256").update("changed body").digest("hex"),
 			},
+		});
+	});
+
+	it("verifies connector archive records and server sources", async () => {
+		const store = join(root, ".autorag", "datasources", "github", "default");
+		mkdirSync(store, { recursive: true });
+		const writeChunks = (content: string): void => {
+			writeFileSync(
+				join(store, "chunks.json"),
+				JSON.stringify({
+					version: 1,
+					skill: "github",
+					instance: "default",
+					updatedAt: 1,
+					chunks: [{ chunkId: "issue-1", docId: "doc-1", hierarchy: [], content, metadata: {} }],
+				}),
+			);
+		};
+		writeChunks("archive body");
+		writeFileSync(
+			configPath,
+			JSON.stringify({
+				searchPaths: [root],
+				workspacePath: root,
+				memoryPath,
+				minSync: { autoInstall: false },
+				datasources: { github: true, lark: true },
+			}),
+		);
+		const archiveSha = createHash("sha256").update("archive body").digest("hex");
+		writeFileSync(
+			memoryPath,
+			JSON.stringify({
+				version: 5,
+				curatedResults: [
+					{
+						resultId: "session-connector:1",
+						sessionId: "session-connector",
+						number: 1,
+						query: "alpha",
+						title: "Alpha",
+						summary: "summary",
+						resultHash: "hash",
+						evidenceIds: ["minsync:chunk-archive", "minsync:chunk-server"],
+						createdAt: 1,
+					},
+				],
+				evidenceChunks: [
+					{
+						stableEvidenceId: "minsync:chunk-archive",
+						method: "minsync",
+						source: "/github/default/chunks/issue-1",
+						content: "archive body",
+						excerptHash: "hash",
+						firstSeenAt: 1,
+						lastSeenAt: 1,
+						sourceVersion: {
+							kind: "local-archive",
+							connector: "github",
+							instanceId: "default",
+							recordId: "issue-1",
+							sha256: archiveSha,
+						},
+					},
+					{
+						stableEvidenceId: "minsync:chunk-server",
+						method: "minsync",
+						source: "/lark/default/messages/msg-1",
+						content: "server body",
+						excerptHash: "hash",
+						firstSeenAt: 1,
+						lastSeenAt: 1,
+						sourceVersion: { kind: "server-source", connector: "lark", instanceId: "default" },
+					},
+				],
+				judgedEvidence: [],
+				insights: [],
+				pendingInsightEntries: [],
+				warnings: [],
+			}),
+		);
+		const json = makeCtx(["session-connector"]);
+		expect(await runEvidence(json.ctx)).toBe(0);
+		const output = JSON.parse(json.stdout[0]);
+		expect(output.results[0].chunks[0].verification).toMatchObject({
+			status: "local-copy-match",
+			currentSha256: archiveSha,
+		});
+		expect(output.results[0].chunks[1].verification).toMatchObject({ status: "server-source" });
+
+		const text = makeCtx(["session-connector"], {}, false);
+		expect(await runEvidence(text.ctx)).toBe(0);
+		expect(text.stdout.join("\n")).toContain("sourceArchive: github/default");
+		expect(text.stdout.join("\n")).toContain("sourceRecordId: issue-1");
+		expect(text.stdout.join("\n")).toContain("verification: local copy match");
+		expect(text.stdout.join("\n")).toContain("sourceConnector: lark/default");
+		expect(text.stdout.join("\n")).toContain("verification: server source (not checked locally)");
+
+		writeChunks("changed body");
+		const changed = makeCtx(["session-connector"]);
+		expect(await runEvidence(changed.ctx)).toBe(0);
+		expect(JSON.parse(changed.stdout[0]).results[0].chunks[0].verification).toMatchObject({
+			status: "modified",
+			currentSha256: createHash("sha256").update("changed body").digest("hex"),
 		});
 	});
 

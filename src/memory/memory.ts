@@ -10,7 +10,7 @@ import {
 	normalizeEvidenceRef,
 	normalizeEvidenceText,
 } from "../retrieval/evidence-id.ts";
-import { isLocalFileSourceVersion, type SourceVersion } from "../retrieval/source-provenance.ts";
+import { normalizeSourceVersion, type SourceVersion } from "../retrieval/source-provenance.ts";
 import type { JudgedEvidenceRecord } from "./judged-evidence.ts";
 
 export interface EvidenceContext {
@@ -163,11 +163,25 @@ const curatedResultSchema = z.object({
 	createdAt: z.number(),
 });
 
-const sourceVersionSchema = z.object({
-	kind: z.literal("local-file"),
-	version: z.string(),
-	sha256: z.string().regex(/^[0-9a-f]{64}$/u),
-});
+const sourceVersionSchema = z.discriminatedUnion("kind", [
+	z.object({
+		kind: z.literal("local-file"),
+		version: z.string(),
+		sha256: z.string().regex(/^[0-9a-f]{64}$/u),
+	}),
+	z.object({
+		kind: z.literal("local-archive"),
+		connector: z.string().min(1),
+		instanceId: z.string().min(1),
+		recordId: z.string().min(1),
+		sha256: z.string().regex(/^[0-9a-f]{64}$/u),
+	}),
+	z.object({
+		kind: z.literal("server-source"),
+		connector: z.string().min(1),
+		instanceId: z.string().min(1),
+	}),
+]);
 
 const evidenceChunkSchema = z
 	.object({
@@ -295,9 +309,7 @@ function normalizeEvidenceContext(context: EvidenceContext): EvidenceContext {
 		context.confidence !== undefined && Number.isFinite(context.confidence)
 			? Math.max(0, Math.min(1, context.confidence))
 			: undefined;
-	const sourceVersion = isLocalFileSourceVersion(context.sourceVersion)
-		? { kind: "local-file" as const, version: context.sourceVersion.version, sha256: context.sourceVersion.sha256 }
-		: undefined;
+	const sourceVersion = normalizeSourceVersion(context.sourceVersion);
 	return {
 		...(retrieverMix.length > 0 ? { retrieverMix } : {}),
 		...(parserType !== undefined ? { parserType } : {}),
