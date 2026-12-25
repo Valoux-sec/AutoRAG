@@ -72,7 +72,7 @@ When the harness collects a source (in the evidence ledger or when a report is i
 
 Judged evidence and evidence chunks persisted in retrieval memory keep the same provenance.
 
-Local archive connectors: chunk-store connectors (`github`, `github-gist`, `rss`, `apple-notes`), chat archives (`discord`, `telegram`, `whatsapp`, `teams`, `slack`, `imessage`, `kakao`), `notion`, `obsidian`, and `mailcrawl`. `lark` and `nogon` record `server-source`. `wombat` and `clawgallery` local archives are not verified yet; they are reported as `unverifiable` with `reason: "archive-not-supported"`.
+Local archive connectors: chunk-store connectors (`github`, `github-gist`, `rss`, `apple-notes`, `bookmarks`), chat archives (`discord`, `telegram`, `whatsapp`, `teams`, `slack`, `imessage`, `kakao`), `notion`, `obsidian`, and `mailcrawl`. `lark` and `nogon` record `server-source`. `wombat` and `clawgallery` local archives are not verified yet; they are reported as `unverifiable` with `reason: "archive-not-supported"`.
 
 Before evidence is reused, the harness applies the current search scope to local file paths, then reads the current source and compares it with the recorded version: SHA-256 for local files and local archives (looked up by message/document ID), and no local read for server sources. Each verification pass caches by source and recorded version identity, so repeated citations of one source are read once per pass; archive reads count as reads.
 

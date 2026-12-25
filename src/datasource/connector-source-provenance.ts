@@ -29,7 +29,13 @@ interface ConnectorEntry {
 	readonly options: Readonly<Record<string, unknown>>;
 }
 
-const CHUNK_STORE_TEMPLATES: ReadonlySet<string> = new Set(["github", "github-gist", "rss", "apple-notes"]);
+const CHUNK_STORE_TEMPLATES: ReadonlySet<string> = new Set([
+	"github",
+	"github-gist",
+	"rss",
+	"apple-notes",
+	"bookmarks",
+]);
 const CHAT_TEMPLATES: ReadonlySet<string> = new Set([
 	"discord",
 	"telegram",
@@ -113,8 +119,9 @@ function decodeSourceSegment(segment: string): string | undefined {
 }
 
 function chunkRecordId(rest: readonly string[]): string | undefined {
-	if (rest[0] !== "chunks" || rest.length < 2) return undefined;
-	return rest.slice(1).join("/");
+	const marker = rest.lastIndexOf("chunks");
+	if (marker < 0 || marker === rest.length - 1) return undefined;
+	return rest.slice(marker + 1).join("/");
 }
 
 export function createConnectorProvenanceResolver(

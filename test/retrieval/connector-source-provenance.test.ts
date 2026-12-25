@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createConnectorProvenanceResolver } from "../../src/datasource/connector-source-provenance.ts";
+import { builtinDatasourceSkillNames } from "../../src/datasource/skills/factory.ts";
 import { captureSourceVersion, SourceVerifier, sourceCheckStatusLabel } from "../../src/retrieval/source-provenance.ts";
 
 let root: string;
@@ -97,6 +98,41 @@ describe("connector source provenance", () => {
 		expect(sourceCheckStatusLabel("unverifiable", "archive-unavailable")).toBe(
 			"unverifiable (local archive unavailable)",
 		);
+	});
+
+	it("captures and verifies a bookmarks record with a folder hierarchy", () => {
+		writeChunkStore("bookmarks", "default", [{ chunkId: "bm-1", content: "Bookmark alpha" }]);
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: { bookmarks: true },
+		});
+		const source = "/bookmarks/default/chrome/Default/Bookmarks-Bar/chunks/chunks/bm-1";
+		const stored = captureSourceVersion(source, { connectors });
+
+		expect(stored).toEqual({
+			kind: "local-archive",
+			connector: "bookmarks",
+			instanceId: "default",
+			recordId: "bm-1",
+			sha256: sha256("Bookmark alpha"),
+		});
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "local-copy-match",
+			currentSha256: sha256("Bookmark alpha"),
+		});
+	});
+
+	it("tracks every builtin datasource template", () => {
+		for (const name of builtinDatasourceSkillNames("darwin")) {
+			const connectors = createConnectorProvenanceResolver({ datasources: { [name]: true } });
+			const ref = connectors.classify(`/${name}/default/chunks/record-1`);
+			expect(ref, name).toBeDefined();
+			if (ref === undefined) continue;
+			if (connectors.supportsLocalArchive(name, "default")) {
+				expect(ref.kind, name).toBe("local-archive");
+				expect(ref.recordId, name).toBeDefined();
+			}
+		}
 	});
 
 	it("keeps version-less archive records unverified and marks unsupported archives", () => {
