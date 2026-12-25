@@ -1,6 +1,10 @@
 export const CLAWGALLERY_DATASOURCE_ID = "clawgallery";
 export const CLAWGALLERY_SOURCE_KIND = "screenshots";
 
+export function clawGalleryDefaultConfigDir(workspaceRoot: string, registrationName: string): string {
+	return `${workspaceRoot}/.autorag/datasources/clawgallery/${registrationName}`;
+}
+
 export function clawGallerySourcePath(instanceId: string, imageId: string): string {
 	return `/${CLAWGALLERY_SOURCE_KIND}/${instanceId}/images/${encodeURIComponent(imageId)}`;
 }

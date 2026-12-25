@@ -235,6 +235,24 @@ describe("reused local source revalidation in memory context", () => {
 		expect(after.results[0]?.chunks[0]).toMatchObject({ verification: { status: "modified" } });
 	});
 
+	it("omits a version-less connector citation whose connector is no longer configured", async () => {
+		const source = "/github/default/chunks/issue-1";
+		const memory = memoryWith([
+			record({ conversationId: "current", source, title: "Omitted unconfigured connector" }),
+		]);
+		const connectors = createConnectorProvenanceResolver({ workspaceRoot: root, datasources: {} });
+		const verifier = new SourceVerifier({ connectors, scope: { searchPaths: [docs] } });
+		const context = await loadMemoryContext(memory, "budget memo owner", {
+			conversationId: "current",
+			verifySource: (candidate) => verifier.verify(candidate.source, candidate.sourceVersion),
+		});
+
+		expect(context.current).toEqual([]);
+		expect(context.sourceIssues).toEqual([{ source, status: "unverifiable", reason: "archive-unavailable" }]);
+		expect(context.text).toContain("unverifiable (local archive unavailable)");
+		expect(context.text).not.toContain("Omitted unconfigured connector");
+	});
+
 	it("keeps a local-copy-match connector record and omits server-source records with labels", async () => {
 		const workspace = join(root, "workspace");
 		const store = join(workspace, ".autorag", "datasources", "github", "default");

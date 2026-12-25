@@ -169,7 +169,7 @@ export class ClawGallerySkill implements DatasourceSkill {
 			content: [
 				"# ClawGallery datasource (clawgallery)",
 				"",
-				"The external `clawgallery` CLI owns image discovery, captions, V-SPLADE, and VDR state. AutoRAG never reads images.jsonl or vdr.sqlite3.",
+				"The external `clawgallery` CLI owns image discovery, captions, V-SPLADE, and VDR state. Provenance verification reads images.jsonl and captions.jsonl read-only and never reads vdr.sqlite3.",
 				"",
 				"Indexing is incremental: refresh runs `bootstrap`, then trusted configuration may run `vdr sync`. Do not trigger captioning or renaming from AutoRAG.",
 				"",

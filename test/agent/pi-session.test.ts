@@ -1244,6 +1244,35 @@ describe("AutoRAG pi coding-agent host", () => {
 			}
 		});
 
+		it("reports a reused version-less connector citation whose connector is no longer configured", async () => {
+			const connectorProvenance = createConnectorProvenanceResolver({ workspaceRoot: root, datasources: {} });
+			const github = scriptedDatasource("github", [
+				[{ source: "/github/default/chunks/issue-1", content: "alpha fact" }],
+			]);
+			const search = fauxAssistantMessage([fauxToolCall("search_datasource_github", { query: "q" })], {
+				stopReason: "toolUse",
+			});
+			const tui = await tuiAgent(
+				[search, citingStep((ids) => `Archive [${ids[0]}].`), citingStep((ids) => `Archive again [${ids[0]}].`)],
+				jevRoute("extra"),
+				{ datasourceSkills: [github], connectorProvenance },
+			);
+			try {
+				const first = await tui.agent.searchDocuments("what is alpha?");
+				expect(first.results).toHaveLength(1);
+
+				const second = await tui.agent.searchDocuments("what is alpha again?");
+				expect(second.answer).toContain("[1]");
+				const diagnostic = second.diagnostics?.find(
+					(candidate) => candidate.code === "reused-source-unverified" && candidate.source === "agent",
+				);
+				expect(diagnostic).toMatchObject({ severity: "warning", reason: "unverifiable", source: "agent" });
+				expect(diagnostic?.message).toContain("unverifiable (local archive unavailable)");
+			} finally {
+				await tui.dispose();
+			}
+		});
+
 		it("reports a reused server-source connector citation and keeps the answer and citation", async () => {
 			const connectorProvenance = createConnectorProvenanceResolver({
 				workspaceRoot: root,

@@ -5,7 +5,7 @@ description: "Search past coding-agent conversations from twenty CLI agents, ind
 
 # Coding-agent sessions (wombat)
 
-The `wombat` datasource searches your past conversations with coding agents: what was asked, decided, or built in earlier sessions, in any project. The external `wombat` CLI parses each agent's own log format, keeps only the user and assistant conversation, and lets MinSync index it incrementally with SPLADE and dense vectors. AutoRAG never opens the agents' logs or wombat's catalog directly.
+The `wombat` datasource searches your past conversations with coding agents: what was asked, decided, or built in earlier sessions, in any project. The external `wombat` CLI parses each agent's own log format, keeps only the user and assistant conversation, and lets MinSync index it incrementally with SPLADE and dense vectors. AutoRAG never opens the agents' logs directly; provenance checks read the recorded chunk from wombat's local catalog (`catalog.sqlite3`, `chunks` table) read-only.
 
 ## Prerequisites
 
@@ -58,6 +58,7 @@ autorag refresh --method datasources
 - Refresh runs `wombat doctor --json`, then `wombat sync --index --json`: parse new and changed sessions into wombat's mirror, then let MinSync index it incrementally. Only changed sessions are parsed and only new chunks are embedded; an unchanged store embeds nothing.
 - Only the user and assistant conversation is indexed. Thinking blocks, tool calls and outputs, and file diffs are not; search for what was said, not for code that was run.
 - Sources are `/wombat/<instance>/chunks/<chunk-id>`. Each hit's first line is a label, `[<sessionKey> | turns A-B | date | title | project]`, with missing parts omitted. `sessionKey` is `<agent>:<session id>`.
+- Provenance verification compares a cited chunk with the `text` recorded for its chunk ID in `catalog.sqlite3`, provided its session is still in the catalog. This is the same row `wombat chunk get` returns; edits to a mirror file that have not been recorded by a new search are not visible. Synthetic grep hits (`grep:<sessionKey>:L<n>`) are not catalog chunks, so they stay version-less (`missing-source-version`).
 
 ## Search behavior
 

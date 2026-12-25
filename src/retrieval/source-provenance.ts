@@ -44,6 +44,8 @@ export type ConnectorArchiveRead =
 
 export interface ConnectorSourceResolver {
 	classify(source: string): ConnectorSourceRef | undefined;
+	/** Classify a source from a known connector namespace when that connector is not configured. */
+	classifyUnconfigured?(source: string): ConnectorSourceRef | undefined;
 	supportsLocalArchive(connector: string, instanceId: string): boolean;
 	readLocalRecord(ref: {
 		readonly connector: string;
@@ -430,6 +432,14 @@ function verifyUncached(
 		const classified = connectors?.classify(source);
 		if (classified !== undefined && connectors !== undefined && !(isLocalPath(source) && existsSync(source))) {
 			return verifyUnversionedConnector(classified, connectors, now);
+		}
+		const unconfigured = connectors?.classifyUnconfigured?.(source);
+		if (unconfigured !== undefined && !(isLocalPath(source) && existsSync(source))) {
+			return {
+				status: "unverifiable",
+				checkedAt: now(),
+				reason: unconfigured.kind === "server-source" ? "missing-source-version" : "archive-unavailable",
+			};
 		}
 		if (!isLocalPath(source)) return undefined;
 		if (scopeBlockReason(source, options.scope) !== undefined) return undefined;

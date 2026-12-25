@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createConnectorProvenanceResolver } from "../../src/datasource/connector-source-provenance.ts";
+import { resolveClawGalleryArchiveDir } from "../../src/datasource/skills/clawgallery/archive.ts";
 import { builtinDatasourceSkillNames } from "../../src/datasource/skills/factory.ts";
 import { captureSourceVersion, SourceVerifier, sourceCheckStatusLabel } from "../../src/retrieval/source-provenance.ts";
 
@@ -26,6 +27,51 @@ afterEach(() => {
 
 function sha256(content: string): string {
 	return createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+function clawGalleryImage(id: string, path: string, active = true, sha256 = "sha-1"): Record<string, unknown> {
+	return {
+		id,
+		path,
+		original_path: path,
+		sha256,
+		size: 1,
+		modified_at: null,
+		discovered_at: "2026-12-25T00:00:00Z",
+		extension: "png",
+		active,
+		removed_at: null,
+	};
+}
+
+function clawGalleryCaption(
+	imageId: string,
+	path: string,
+	title: string,
+	description: string,
+	sourceSha256: string | null = "sha-1",
+): Record<string, unknown> {
+	return {
+		image_id: imageId,
+		path,
+		source_sha256: sourceSha256,
+		title,
+		description,
+		model: "test",
+		provider: "test",
+		created_at: "2026-12-25T00:00:00Z",
+		filename_meaningful: false,
+	};
+}
+
+function writeClawGalleryState(
+	dir: string,
+	images: readonly Record<string, unknown>[],
+	captions: readonly Record<string, unknown>[],
+): void {
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "images.jsonl"), images.map((image) => `${JSON.stringify(image)}\n`).join(""));
+	writeFileSync(join(dir, "captions.jsonl"), captions.map((caption) => `${JSON.stringify(caption)}\n`).join(""));
 }
 
 function writeChunkStore(
@@ -135,10 +181,10 @@ describe("connector source provenance", () => {
 		}
 	});
 
-	it("keeps version-less archive records unverified and marks unsupported archives", () => {
+	it("keeps version-less archive records unverified", () => {
 		const connectors = createConnectorProvenanceResolver({
 			workspaceRoot: workspace,
-			datasources: { github: true, wombat: true },
+			datasources: { github: true },
 		});
 		expect(new SourceVerifier({ connectors }).verify("/github/default/chunks/missing", undefined)).toMatchObject({
 			status: "unverifiable",
@@ -147,31 +193,326 @@ describe("connector source provenance", () => {
 		expect(sourceCheckStatusLabel("unverifiable", "missing-source-version")).toBe(
 			"unverifiable (no recorded version)",
 		);
-
-		const wombat = "/wombat/default/chunks/c1";
-		expect(captureSourceVersion(wombat, { connectors })).toBeUndefined();
-		expect(new SourceVerifier({ connectors }).verify(wombat, undefined)).toMatchObject({
-			status: "unverifiable",
-			reason: "archive-not-supported",
-		});
 		expect(sourceCheckStatusLabel("unverifiable", "archive-not-supported")).toBe(
 			"unverifiable (local archive not supported)",
 		);
 
-		const aliased = createConnectorProvenanceResolver({
+		const archiveConnectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: {
+				wombat: { connector: { dataDir: join(root, "missing-wombat") } },
+				screenshots: {
+					type: "clawgallery",
+					instanceId: "default",
+					connector: { configDir: join(root, "missing-clawgallery") },
+				},
+			},
+		});
+		const archiveVerifier = new SourceVerifier({ connectors: archiveConnectors });
+		expect(archiveVerifier.verify("/wombat/default/chunks/missing", undefined)).toMatchObject({
+			status: "unverifiable",
+			reason: "missing-source-version",
+		});
+		expect(archiveVerifier.verify("/screenshots/default/images/missing", undefined)).toMatchObject({
+			status: "unverifiable",
+			reason: "missing-source-version",
+		});
+	});
+
+	it("reports a version-less connector citation whose connector is no longer configured", () => {
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: {},
+		});
+		const verifier = new SourceVerifier({
+			connectors,
+			scope: { searchPaths: [workspace] },
+		});
+		for (const source of [
+			"/github/default/chunks/issue-1",
+			"/wombat/default/chunks/chunk-1",
+			"/screenshots/default/images/img-1",
+		]) {
+			expect(verifier.verify(source, undefined)).toMatchObject({
+				status: "unverifiable",
+				reason: "archive-unavailable",
+			});
+		}
+		expect(verifier.verify("/lark/default/messages/msg-1", undefined)).toMatchObject({
+			status: "unverifiable",
+			reason: "missing-source-version",
+		});
+		expect(verifier.reads).toBe(0);
+		expect(sourceCheckStatusLabel("unverifiable", "archive-unavailable")).toBe(
+			"unverifiable (local archive unavailable)",
+		);
+	});
+
+	it("compares wombat chunks with the catalog record and reports edits and deletions", () => {
+		const dataDir = join(root, "wombat-data");
+		mkdirSync(dataDir, { recursive: true });
+		const dbPath = join(dataDir, "catalog.sqlite3");
+		const db = new DatabaseSync(dbPath);
+		db.exec(`
+			CREATE TABLE sessions (
+				catalog_key TEXT PRIMARY KEY, item_key TEXT NOT NULL UNIQUE, agent TEXT NOT NULL,
+				session_id TEXT NOT NULL, source_path TEXT NOT NULL, mirror_rel_path TEXT NOT NULL UNIQUE,
+				cwd TEXT, title TEXT NOT NULL, started_at TEXT, ended_at TEXT,
+				turn_count INTEGER NOT NULL, mirror_sha256 TEXT NOT NULL
+			);
+			CREATE TABLE chunks (
+				chunk_id TEXT PRIMARY KEY, catalog_key TEXT NOT NULL, mirror_rel_path TEXT NOT NULL,
+				start_turn INTEGER NOT NULL, end_turn INTEGER NOT NULL, text TEXT NOT NULL
+			);
+			INSERT INTO sessions VALUES (
+				'codex:s1', 'codex:s1', 'codex', 's1', '/logs/s1.jsonl', 'codex/proj/s1__abc.md',
+				'/proj', 'Session title', '2026-12-25T00:00:00Z', '2026-12-25T00:01:00Z', 1, 'mirror-hash'
+			);
+			INSERT INTO chunks VALUES (
+				'wombat-chunk-1', 'codex:s1', 'codex/proj/s1__abc.md', 1, 1, 'wombat alpha'
+			);
+		`);
+		db.close();
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: { wombat: { connector: { dataDir } } },
+		});
+		const source = "/wombat/default/chunks/wombat-chunk-1";
+		const stored = captureSourceVersion(source, { connectors });
+
+		expect(stored).toEqual({
+			kind: "local-archive",
+			connector: "wombat",
+			instanceId: "default",
+			recordId: "wombat-chunk-1",
+			sha256: sha256("wombat alpha"),
+		});
+		const verifier = new SourceVerifier({ connectors });
+		expect(verifier.verify(source, stored)).toMatchObject({
+			status: "local-copy-match",
+			currentSha256: sha256("wombat alpha"),
+		});
+
+		const edit = new DatabaseSync(dbPath);
+		edit.prepare("UPDATE chunks SET text = ? WHERE chunk_id = ?").run("wombat beta", "wombat-chunk-1");
+		edit.close();
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "modified",
+			currentSha256: sha256("wombat beta"),
+		});
+
+		const removeSession = new DatabaseSync(dbPath);
+		removeSession.prepare("DELETE FROM sessions WHERE catalog_key = ?").run("codex:s1");
+		removeSession.close();
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({ status: "deleted" });
+
+		rmSync(dataDir, { recursive: true, force: true });
+		expect(captureSourceVersion(source, { connectors })).toBeUndefined();
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "unverifiable",
+			reason: "archive-unavailable",
+		});
+	});
+
+	it("compares ClawGallery images with the latest active record and current caption", () => {
+		const imagePath = join(root, "images", "Login screen.png");
+		const configDir = join(workspace, ".autorag", "datasources", "clawgallery", "screenshots");
+		writeClawGalleryState(
+			configDir,
+			[clawGalleryImage("img-1", imagePath)],
+			[clawGalleryCaption("img-1", imagePath, "Login screen", "A login form")],
+		);
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: { screenshots: { type: "clawgallery", instanceId: "default" } },
+		});
+		const source = `/screenshots/default/images/${encodeURIComponent(imagePath)}`;
+		const expected = "Login screen\nA login form";
+		const stored = captureSourceVersion(source, { connectors });
+
+		expect(stored).toEqual({
+			kind: "local-archive",
+			connector: "screenshots",
+			instanceId: "default",
+			recordId: imagePath,
+			sha256: sha256(expected),
+		});
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "local-copy-match",
+			currentSha256: sha256(expected),
+		});
+
+		const byId = "/screenshots/default/images/img-1";
+		expect(captureSourceVersion(byId, { connectors })).toMatchObject({
+			kind: "local-archive",
+			recordId: "img-1",
+			sha256: sha256(expected),
+		});
+
+		appendFileSync(
+			join(configDir, "captions.jsonl"),
+			`${JSON.stringify(clawGalleryCaption("img-1", imagePath, "Login screen", "An edited login form"))}\n`,
+		);
+		const edited = "Login screen\nAn edited login form";
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "modified",
+			currentSha256: sha256(edited),
+		});
+
+		appendFileSync(
+			join(configDir, "captions.jsonl"),
+			`${JSON.stringify(clawGalleryCaption("img-1", imagePath, "Stale title", "Stale caption", "sha-old"))}\n`,
+		);
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "modified",
+			currentSha256: sha256(imagePath),
+		});
+
+		appendFileSync(
+			join(configDir, "images.jsonl"),
+			`${JSON.stringify(clawGalleryImage("img-1", imagePath, false))}\n`,
+		);
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({ status: "deleted" });
+
+		appendFileSync(
+			join(configDir, "images.jsonl"),
+			`${JSON.stringify(clawGalleryImage("img-1", imagePath, true))}\n`,
+		);
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "modified",
+			currentSha256: sha256(imagePath),
+		});
+
+		rmSync(configDir, { recursive: true, force: true });
+		expect(captureSourceVersion(source, { connectors })).toBeUndefined();
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "unverifiable",
+			reason: "archive-unavailable",
+		});
+	});
+
+	it("reads ClawGallery aliases from their registration state directory and configured configDir", () => {
+		const firstDir = join(workspace, ".autorag", "datasources", "clawgallery", "first");
+		writeClawGalleryState(
+			firstDir,
+			[clawGalleryImage("photo-first", "/pics/first.png")],
+			[clawGalleryCaption("photo-first", "/pics/first.png", "First", "First caption")],
+		);
+		const secondDir = join(root, "second-gallery");
+		writeClawGalleryState(
+			secondDir,
+			[clawGalleryImage("photo-second", "/pics/second.png")],
+			[clawGalleryCaption("photo-second", "/pics/second.png", "Second", "Second caption")],
+		);
+		const connectors = createConnectorProvenanceResolver({
 			workspaceRoot: workspace,
 			datasources: {
 				first: { type: "clawgallery" },
-				second: { type: "clawgallery" },
+				second: { type: "clawgallery", connector: { configDir: secondDir } },
 			},
 		});
-		const secondGallery = "/screenshots/second/images/photo.png";
-		expect(captureSourceVersion(secondGallery, { connectors: aliased })).toBeUndefined();
-		expect(new SourceVerifier({ connectors: aliased }).verify(secondGallery, undefined)).toMatchObject({
-			status: "unverifiable",
-			reason: "archive-not-supported",
+		const firstSource = "/screenshots/first/images/photo-first";
+		const firstStored = captureSourceVersion(firstSource, { connectors });
+		expect(firstStored).toMatchObject({
+			kind: "local-archive",
+			connector: "screenshots",
+			instanceId: "first",
+			recordId: "photo-first",
+			sha256: sha256("First\nFirst caption"),
+		});
+		expect(new SourceVerifier({ connectors }).verify(firstSource, firstStored)).toMatchObject({
+			status: "local-copy-match",
+		});
+
+		const secondSource = "/screenshots/second/images/photo-second";
+		const secondStored = captureSourceVersion(secondSource, { connectors });
+		expect(secondStored).toMatchObject({
+			kind: "local-archive",
+			connector: "screenshots",
+			instanceId: "second",
+			recordId: "photo-second",
+			sha256: sha256("Second\nSecond caption"),
+		});
+		expect(new SourceVerifier({ connectors }).verify(secondSource, secondStored)).toMatchObject({
+			status: "local-copy-match",
 		});
 	});
+
+	it("treats a missing ClawGallery caption log as uncaptioned and a malformed log as unavailable", () => {
+		const imagePath = join(root, "images", "Plain.png");
+		const configDir = join(root, "clawgallery-state");
+		mkdirSync(configDir, { recursive: true });
+		writeFileSync(join(configDir, "images.jsonl"), `${JSON.stringify(clawGalleryImage("plain-1", imagePath))}\n`);
+		const connectors = createConnectorProvenanceResolver({
+			workspaceRoot: workspace,
+			datasources: { gallery: { type: "clawgallery", connector: { configDir } } },
+		});
+		const source = "/screenshots/gallery/images/plain-1";
+		const stored = captureSourceVersion(source, { connectors });
+		expect(stored).toMatchObject({
+			kind: "local-archive",
+			recordId: "plain-1",
+			sha256: sha256(imagePath),
+		});
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "local-copy-match",
+		});
+
+		writeFileSync(join(configDir, "captions.jsonl"), "{not json\n");
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "unverifiable",
+			reason: "archive-unavailable",
+		});
+		writeFileSync(
+			join(configDir, "captions.jsonl"),
+			`${JSON.stringify({ image_id: "plain-1", path: imagePath, title: null, description: "Broken" })}\n`,
+		);
+		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "unverifiable",
+			reason: "archive-unavailable",
+		});
+	});
+
+	it("ignores an inherited ClawGallery config dir when connector env deletes it", () => {
+		const previous = process.env.CLAWGALLERY_CONFIG_DIR;
+		process.env.CLAWGALLERY_CONFIG_DIR = join(root, "inherited-gallery");
+		try {
+			expect(resolveClawGalleryArchiveDir({ env: { CLAWGALLERY_CONFIG_DIR: undefined } })).not.toBe(
+				resolve(join(root, "inherited-gallery")),
+			);
+			expect(resolveClawGalleryArchiveDir({ env: {} })).toBe(resolve(join(root, "inherited-gallery")));
+		} finally {
+			if (previous === undefined) delete process.env.CLAWGALLERY_CONFIG_DIR;
+			else process.env.CLAWGALLERY_CONFIG_DIR = previous;
+		}
+	});
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"reports an unreadable ClawGallery state as access denied",
+		() => {
+			const configDir = join(root, "locked-gallery");
+			writeClawGalleryState(
+				configDir,
+				[clawGalleryImage("lock-1", "/pics/lock.png")],
+				[clawGalleryCaption("lock-1", "/pics/lock.png", "Lock", "Locked")],
+			);
+			const connectors = createConnectorProvenanceResolver({
+				workspaceRoot: workspace,
+				datasources: { locked: { type: "clawgallery", connector: { configDir } } },
+			});
+			const source = "/screenshots/locked/images/lock-1";
+			const stored = captureSourceVersion(source, { connectors });
+			chmodSync(join(configDir, "images.jsonl"), 0o000);
+			try {
+				expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+					status: "access-denied",
+					reason: "permission-denied",
+				});
+			} finally {
+				chmodSync(join(configDir, "images.jsonl"), 0o644);
+			}
+		},
+	);
 
 	it("distinguishes a server-source connector", () => {
 		const connectors = createConnectorProvenanceResolver({ workspaceRoot: workspace, datasources: { lark: true } });

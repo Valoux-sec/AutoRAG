@@ -2387,6 +2387,10 @@ export function buildAgentOptions(
 			}),
 	});
 	opts.embedder = embedder;
+	opts.connectorProvenance = createConnectorProvenanceResolver({
+		workspaceRoot: config.workspacePath,
+		datasources: config.datasources,
+	});
 	if (config.datasources !== undefined) {
 		const { skills, unknown, retired } = buildDatasourceSkills(config.datasources, config.workspacePath, {
 			embedder,
@@ -2402,10 +2406,6 @@ export function buildAgentOptions(
 			},
 		});
 		if (skills.length > 0) opts.datasourceSkills = skills;
-		opts.connectorProvenance = createConnectorProvenanceResolver({
-			workspaceRoot: config.workspacePath,
-			datasources: config.datasources,
-		});
 		const diagnostics: SearchDocumentDiagnostic[] = [];
 		if (retired.length > 0) {
 			const names = retired.map((name) => name.replace(/[^A-Za-z0-9._-]/g, "?").slice(0, 80));
