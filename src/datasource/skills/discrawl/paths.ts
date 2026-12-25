@@ -1,4 +1,6 @@
-import { join } from "node:path";
+import { isAbsolute, join, win32 } from "node:path";
+import { resolveUserHome } from "../../../config/home.ts";
+import { getEnvEntry } from "../../../process/controlled-env.ts";
 
 export const AUTORAG_DIRNAME = ".autorag";
 export const DATASOURCES_DIRNAME = "datasources";
@@ -16,6 +18,28 @@ export function discrawlConfigPath(workspaceRoot: string): string {
 
 export function discrawlDatabasePath(workspaceRoot: string): string {
 	return join(discrawlDatasourceRoot(workspaceRoot), "discrawl.db");
+}
+
+export function discrawlStoreCandidates(
+	workspaceRoot: string | undefined,
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): readonly string[] {
+	const home = resolveUserHome(env);
+	const xdgDataHome = env.XDG_DATA_HOME;
+	const localAppData = platform === "win32" ? getEnvEntry(env, "LOCALAPPDATA", "win32") : undefined;
+	return [
+		...(localAppData && (win32.isAbsolute(localAppData) || isAbsolute(localAppData))
+			? [join(localAppData, "discrawl", "discrawl.db")]
+			: []),
+		...(xdgDataHome && isAbsolute(xdgDataHome) ? [join(xdgDataHome, "discrawl", "discrawl.db")] : []),
+		join(home, "Library", "Application Support", "discrawl", "discrawl.db"),
+		join(home, ".local", "share", "discrawl", "discrawl.db"),
+		join(home, ".discrawl", "discrawl.db"),
+		...(workspaceRoot === undefined
+			? []
+			: [join(workspaceRoot, AUTORAG_DIRNAME, DATASOURCES_DIRNAME, DISCRAWL_DATASOURCE_DIRNAME, "discrawl.db")]),
+	];
 }
 
 export function discrawlSourcePath(instanceId: string, messageId: string): string {

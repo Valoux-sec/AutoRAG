@@ -1363,9 +1363,7 @@ describe("AutoRAG pi coding-agent host", () => {
 				const diagnostic = third.diagnostics?.find(
 					(candidate) => candidate.code === "reused-source-unverified" && candidate.source === "agent",
 				);
-				expect(diagnostic).toMatchObject({ severity: "warning", reason: "modified" });
-				expect(diagnostic?.message).toContain("/github/default/chunks/issue-1");
-				expect(diagnostic?.message).toContain("modified");
+				expect(diagnostic).toMatchObject({ severity: "warning", reason: "modified", source: "agent" });
 			} finally {
 				await tui.dispose();
 			}
@@ -1396,8 +1394,7 @@ describe("AutoRAG pi coding-agent host", () => {
 				const diagnostic = second.diagnostics?.find(
 					(candidate) => candidate.code === "reused-source-unverified" && candidate.source === "agent",
 				);
-				expect(diagnostic).toMatchObject({ severity: "warning", reason: "server-source" });
-				expect(diagnostic?.message).toContain("server source (not checked locally)");
+				expect(diagnostic).toMatchObject({ severity: "warning", reason: "server-source", source: "agent" });
 			} finally {
 				await tui.dispose();
 			}

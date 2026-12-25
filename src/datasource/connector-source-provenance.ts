@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { normalizeVirtualPath } from "../retrieval/scope.ts";
@@ -11,7 +11,7 @@ import { datasourceChunkStorePath } from "./chunk-store.ts";
 import { openReadOnlySqlite } from "./grep.ts";
 import { readTomlDbPath, resolveCrawlerDbPath } from "./sidecar/config.ts";
 import { CRAWLER_DESCRIPTORS } from "./sidecar/descriptors.ts";
-import { discrawlConfigPath, discrawlDatabasePath } from "./skills/discrawl/paths.ts";
+import { discrawlConfigPath, discrawlDatabasePath, discrawlStoreCandidates } from "./skills/discrawl/paths.ts";
 import type { DatasourceSkillConfig, DatasourcesConfig } from "./skills/factory.ts";
 import { mailcrawlArchivePath } from "./skills/mailcrawl/config.ts";
 import { resolveNotcrawlDbPath } from "./skills/notion/index.ts";
@@ -62,16 +62,15 @@ function nonEmptyString(value: unknown): string | undefined {
 	return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-function expandHome(path: string): string {
-	if (path === "~") return homedir();
-	const prefixed = path.startsWith("~/") || (sep === "\\" && path.startsWith("~\\"));
-	return prefixed ? join(homedir(), path.slice(2)) : path;
-}
-
 function fileSystemErrorCode(error: unknown): string | undefined {
 	if (typeof error !== "object" || error === null) return undefined;
 	const code = (error as { readonly code?: unknown }).code;
 	return typeof code === "string" ? code : undefined;
+}
+
+function isPermissionError(error: unknown): boolean {
+	const code = fileSystemErrorCode(error);
+	return code === "EACCES" || code === "EPERM";
 }
 
 function isWithinRoot(root: string, target: string): boolean {
@@ -148,7 +147,7 @@ export function createConnectorProvenanceResolver(
 		entriesByRoot.get(connector)?.find((entry) => entry.instanceId === instanceId);
 
 	function classify(source: string): ConnectorSourceRef | undefined {
-		if (typeof source !== "string" || source.length === 0 || source.includes("#")) return undefined;
+		if (source.length === 0 || source.includes("#")) return undefined;
 		const normalized = normalizeVirtualPath(source);
 		if (!normalized.startsWith("/") || normalized === "/") return undefined;
 		const segments = normalized.slice(1).split("/");
@@ -171,13 +170,10 @@ export function createConnectorProvenanceResolver(
 		if (SERVER_TEMPLATES.has(entry.template)) {
 			return { kind: "server-source", connector: root, instanceId };
 		}
-		let recordId: string | undefined;
-		if (entry.template === "obsidian") recordId = decodePosixRelativePath(rest);
-		else if (entry.template === "clawgallery") {
-			recordId = rest[0] === "images" && rest.length >= 2 ? rest.slice(1).join("/") : undefined;
-		} else {
-			recordId = chunkRecordId(rest);
+		if (!LOCAL_ARCHIVE_TEMPLATES.has(entry.template)) {
+			return { kind: "local-archive", connector: root, instanceId };
 		}
+		const recordId = entry.template === "obsidian" ? decodePosixRelativePath(rest) : chunkRecordId(rest);
 		return {
 			kind: "local-archive",
 			connector: root,
@@ -197,8 +193,7 @@ export function createConnectorProvenanceResolver(
 		readonly recordId: string;
 	}): ConnectorArchiveRead {
 		const entry = findEntry(ref.connector, ref.instanceId);
-		if (entry === undefined) return { status: "unavailable" };
-		if (!supportsLocalArchive(ref.connector, ref.instanceId)) return { status: "unavailable" };
+		if (entry === undefined || !LOCAL_ARCHIVE_TEMPLATES.has(entry.template)) return { status: "unavailable" };
 		try {
 			if (CHUNK_STORE_TEMPLATES.has(entry.template)) {
 				return readChunkStoreRecord(workspaceRoot, entry, ref.recordId);
@@ -228,8 +223,7 @@ function readChunkStoreRecord(
 	try {
 		parsed = JSON.parse(readFileSync(storePath, "utf8"));
 	} catch (error) {
-		const code = fileSystemErrorCode(error);
-		return code === "EACCES" || code === "EPERM" ? { status: "access-denied" } : { status: "unavailable" };
+		return isPermissionError(error) ? { status: "access-denied" } : { status: "unavailable" };
 	}
 	if (!isRecord(parsed) || !Array.isArray(parsed.chunks)) return { status: "unavailable" };
 	for (const candidate of parsed.chunks) {
@@ -248,12 +242,17 @@ function readSqliteArchive(
 	read: (db: ReadOnlyArchiveDb) => ConnectorArchiveRead,
 ): ConnectorArchiveRead {
 	if (!existsSync(dbPath)) return { status: "unavailable" };
+	try {
+		accessSync(dbPath, constants.R_OK);
+	} catch (error) {
+		return isPermissionError(error) ? { status: "access-denied" } : { status: "unavailable" };
+	}
 	const db = openReadOnlySqlite(dbPath);
 	if (db === undefined) return { status: "unavailable" };
 	try {
 		return read(db);
-	} catch {
-		return { status: "unavailable" };
+	} catch (error) {
+		return isPermissionError(error) ? { status: "access-denied" } : { status: "unavailable" };
 	} finally {
 		db.close();
 	}
@@ -307,12 +306,12 @@ function resolveChatArchivePath(entry: ConnectorEntry, workspaceRoot: string | u
 			);
 		case "slack":
 			return resolveCrawlerDbPath(CRAWLER_DESCRIPTORS.slack, connector, join(homedir(), ".slacrawl", "slacrawl.db"));
-		case "imessage": {
-			const archivePath = nonEmptyString(connector.archivePath);
-			const defaultDb =
-				archivePath !== undefined ? expandHome(archivePath) : join(homedir(), ".imsgcrawl", "archive.db");
-			return resolveCrawlerDbPath(CRAWLER_DESCRIPTORS.imessage, connector, defaultDb);
-		}
+		case "imessage":
+			return resolveCrawlerDbPath(
+				CRAWLER_DESCRIPTORS.imessage,
+				connector,
+				nonEmptyString(connector.archivePath) ?? join(homedir(), ".imsgcrawl", "archive.db"),
+			);
 		case "kakao": {
 			const dataDir =
 				nonEmptyString(connector.workspacePath) ?? join(homedir(), "Library", "Application Support", "katok");
@@ -327,11 +326,13 @@ function resolveDiscordArchivePath(
 	connector: Readonly<Record<string, unknown>>,
 	workspaceRoot: string | undefined,
 ): string | undefined {
+	const workspace = nonEmptyString(connector.workspacePath) ?? nonEmptyString(connector.root) ?? workspaceRoot;
 	const configPath = nonEmptyString(connector.configPath);
 	const defaultDb =
 		(configPath !== undefined ? readTomlDbPath(configPath) : undefined) ??
-		(workspaceRoot !== undefined ? readTomlDbPath(discrawlConfigPath(workspaceRoot)) : undefined) ??
-		(workspaceRoot !== undefined ? discrawlDatabasePath(workspaceRoot) : undefined);
+		(workspace !== undefined ? readTomlDbPath(discrawlConfigPath(workspace)) : undefined) ??
+		discrawlStoreCandidates(workspace).find((candidate) => existsSync(candidate)) ??
+		(workspace !== undefined ? discrawlDatabasePath(workspace) : undefined);
 	return defaultDb === undefined ? undefined : resolveCrawlerDbPath(CRAWLER_DESCRIPTORS.discord, connector, defaultDb);
 }
 
@@ -359,12 +360,10 @@ function readObsidianNote(entry: ConnectorEntry, recordId: string): ConnectorArc
 function readNotionPage(entry: ConnectorEntry, recordId: string): ConnectorArchiveRead {
 	const databasePath = nonEmptyString(entry.options.databasePath);
 	const configPath = nonEmptyString(entry.options.configPath);
-	const dbPath = expandHome(
-		resolveNotcrawlDbPath({
-			...(databasePath !== undefined ? { databasePath } : {}),
-			...(configPath !== undefined ? { configPath } : {}),
-		}),
-	);
+	const dbPath = resolveNotcrawlDbPath({
+		...(databasePath !== undefined ? { databasePath } : {}),
+		...(configPath !== undefined ? { configPath } : {}),
+	});
 	return readSqliteArchive(dbPath, (db) => {
 		const page = db.prepare("select title from pages where id = ? and alive = 1").get(recordId) as
 			| { readonly title?: unknown }

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -67,11 +67,12 @@ describe("connector source provenance", () => {
 			sha256: sha256("alpha"),
 		});
 		const verifier = new SourceVerifier({ connectors });
-		expect(verifier.verify(source, stored)).toMatchObject({
+		const matched = verifier.verify(source, stored);
+		expect(matched).toMatchObject({
 			status: "local-copy-match",
 			currentSha256: sha256("alpha"),
 		});
-		expect(verifier.verify(source, stored)?.status).toBe("local-copy-match");
+		expect(verifier.verify(source, stored)).toBe(matched);
 		expect(verifier.reads).toBe(1);
 		expect(sourceCheckStatusLabel("local-copy-match")).toBe("local copy match");
 
@@ -86,6 +87,10 @@ describe("connector source provenance", () => {
 
 		rmSync(join(workspace, ".autorag"), { recursive: true, force: true });
 		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+			status: "unverifiable",
+			reason: "archive-unavailable",
+		});
+		expect(new SourceVerifier().verify(source, stored)).toMatchObject({
 			status: "unverifiable",
 			reason: "archive-unavailable",
 		});
@@ -143,6 +148,54 @@ describe("connector source provenance", () => {
 		expect(verifier.verify(source, undefined)).toMatchObject({ status: "server-source" });
 		expect(verifier.reads).toBe(0);
 		expect(sourceCheckStatusLabel("server-source")).toBe("server source (not checked locally)");
+	});
+
+	it("locates the default discrawl archive from OS data directories", () => {
+		const dataDir = join(root, "data");
+		const dbDir = join(dataDir, "discrawl");
+		mkdirSync(dbDir, { recursive: true });
+		const dbPath = join(dbDir, "discrawl.db");
+		const db = new DatabaseSync(dbPath);
+		db.exec(`
+			CREATE TABLE guilds (id TEXT, name TEXT);
+			CREATE TABLE channels (id TEXT, name TEXT);
+			CREATE TABLE messages (
+				id TEXT PRIMARY KEY, channel_id TEXT, guild_id TEXT, content TEXT,
+				normalized_content TEXT, deleted_at TEXT
+			);
+			INSERT INTO guilds VALUES ('G1', 'Guild');
+			INSERT INTO channels VALUES ('C1', 'general');
+			INSERT INTO messages VALUES ('disc-1', 'C1', 'G1', 'discord default', 'discord default', NULL);
+		`);
+		db.close();
+		const previousXdg = process.env.XDG_DATA_HOME;
+		const previousLocalAppData = process.env.LOCALAPPDATA;
+		process.env.XDG_DATA_HOME = dataDir;
+		process.env.LOCALAPPDATA = dataDir;
+		try {
+			const connectors = createConnectorProvenanceResolver({
+				workspaceRoot: workspace,
+				datasources: { discord: { connector: { root: join(root, "discrawl-root") } } },
+			});
+			const source = "/discord/default/chunks/disc-1";
+			const stored = captureSourceVersion(source, { connectors });
+
+			expect(stored).toMatchObject({
+				kind: "local-archive",
+				connector: "discord",
+				instanceId: "default",
+				recordId: "disc-1",
+				sha256: sha256("discord default"),
+			});
+			expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+				status: "local-copy-match",
+			});
+		} finally {
+			if (previousXdg === undefined) delete process.env.XDG_DATA_HOME;
+			else process.env.XDG_DATA_HOME = previousXdg;
+			if (previousLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+			else process.env.LOCALAPPDATA = previousLocalAppData;
+		}
 	});
 
 	it("compares chat archive messages by event ID and reports edits and deletions", () => {
@@ -264,6 +317,38 @@ describe("connector source provenance", () => {
 		remove.close();
 		expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({ status: "deleted" });
 	});
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"reports an unreadable archive as access denied",
+		() => {
+			const dbPath = join(root, "notcrawl.db");
+			const db = new DatabaseSync(dbPath);
+			db.exec(`
+				CREATE TABLE pages (id TEXT PRIMARY KEY, title TEXT, url TEXT, last_edited_time INTEGER, alive INTEGER);
+				CREATE TABLE blocks (
+					id TEXT PRIMARY KEY, page_id TEXT, type TEXT, text TEXT, display_order INTEGER, alive INTEGER
+				);
+				INSERT INTO pages VALUES ('pg-1', 'Plan', NULL, 1, 1);
+				INSERT INTO blocks VALUES ('b1', 'pg-1', 'paragraph', 'alpha', 1, 1);
+			`);
+			db.close();
+			const connectors = createConnectorProvenanceResolver({
+				workspaceRoot: workspace,
+				datasources: { notion: { connector: { databasePath: dbPath } } },
+			});
+			const source = "/notion/default/chunks/pg-1";
+			const stored = captureSourceVersion(source, { connectors });
+			chmodSync(dbPath, 0o000);
+			try {
+				expect(new SourceVerifier({ connectors }).verify(source, stored)).toMatchObject({
+					status: "access-denied",
+					reason: "permission-denied",
+				});
+			} finally {
+				chmodSync(dbPath, 0o644);
+			}
+		},
+	);
 
 	it("compares Obsidian vault notes by document ID and blocks path escapes", () => {
 		mkdirSync(join(vault, "Projects"), { recursive: true });

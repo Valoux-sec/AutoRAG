@@ -1,7 +1,8 @@
 import { accessSync, constants, existsSync } from "node:fs";
-import { delimiter, isAbsolute, join, resolve, win32 } from "node:path";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { resolveAutoRAGHome, resolveUserHome } from "../config/home.ts";
 import { type ResolvedFileeBinary, type ResolveFileeBinaryOptions, resolveFileeBinary } from "../convert/index.ts";
+import { discrawlStoreCandidates } from "../datasource/skills/discrawl/paths.ts";
 import { canonicalDatasourceTemplate, datasourceSkillSupported } from "../datasource/skills/factory.ts";
 import {
 	findNogonEntries,
@@ -31,7 +32,6 @@ import { acquireFileLock, type FileLockHandle } from "../filesystem/file-lock.ts
 import { resolveMinSyncBinary } from "../minsync/binary.ts";
 import { AUTO_RETRIEVER_ID, isSparseOnlyEmbedder } from "../minsync/embedder-config.ts";
 import type { MinSyncEmbedderConfig } from "../minsync/types.ts";
-import { getEnvEntry } from "../process/controlled-env.ts";
 import { pathEnvValue } from "../process/path-env.ts";
 import { normalizeEmbedder, readRawConfigObject, writeConfigObject } from "./config.ts";
 
@@ -158,25 +158,6 @@ function storesFor(
 	return [];
 }
 
-function discrawlStoreCandidates(
-	workspace: string,
-	env: NodeJS.ProcessEnv,
-	platform: NodeJS.Platform = process.platform,
-): readonly string[] {
-	const home = resolveUserHome(env);
-	const xdgDataHome = env.XDG_DATA_HOME;
-	const localAppData = platform === "win32" ? getEnvEntry(env, "LOCALAPPDATA", "win32") : undefined;
-	return [
-		...(localAppData && (win32.isAbsolute(localAppData) || isAbsolute(localAppData))
-			? [join(localAppData, "discrawl", "discrawl.db")]
-			: []),
-		...(xdgDataHome && isAbsolute(xdgDataHome) ? [join(xdgDataHome, "discrawl", "discrawl.db")] : []),
-		join(home, "Library", "Application Support", "discrawl", "discrawl.db"),
-		join(home, ".local", "share", "discrawl", "discrawl.db"),
-		join(home, ".discrawl", "discrawl.db"),
-		join(workspace, ".autorag", "datasources", "discrawl", "discrawl.db"),
-	];
-}
 function datasourceNames(config: Record<string, unknown>, platform: NodeJS.Platform): string[] {
 	const configured = Object.keys((config.datasources ?? {}) as Record<string, unknown>);
 	return [
