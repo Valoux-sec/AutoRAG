@@ -24,6 +24,7 @@ import {
 	type QueryRoute,
 	WEB_DATASOURCE_ID,
 } from "../../src/agent/query-routing.ts";
+import { createConnectorProvenanceResolver } from "../../src/datasource/connector-source-provenance.ts";
 import type { DatasourceSkill } from "../../src/datasource/types.ts";
 import { RetrievalMemory } from "../../src/memory/memory.ts";
 import type { RetrievalMethod, RetrievalOptions, RetrievalResult } from "../../src/retrieval/types.ts";
@@ -68,7 +69,10 @@ function jevRoute(route: QueryRoute): JevBackend {
 async function tuiAgent(
 	responses: FauxResponseStep[],
 	jev: JevBackend = jevRoute("extra"),
-	extra: Pick<AutoRAGAgentOptions, "datasourceSkills" | "memoryPath" | "memoryEmbedder" | "tools"> = {},
+	extra: Pick<
+		AutoRAGAgentOptions,
+		"datasourceSkills" | "memoryPath" | "memoryEmbedder" | "connectorProvenance" | "tools"
+	> = {},
 	ui: Partial<ExtensionUIContext> = {},
 ) {
 	const registration = registerFauxProvider({ api: `faux-tui-${randomUUID()}`, models: [{ id: "tui-model" }] });
@@ -1176,6 +1180,125 @@ describe("AutoRAG pi coding-agent host", () => {
 				);
 				expect(diagnostic).toMatchObject({ severity: "warning", reason: "modified" });
 				expect(diagnostic?.message).toContain(file);
+			} finally {
+				await tui.dispose();
+			}
+		});
+
+		it("reports a reused connector archive whose local copy changed and keeps the answer and citation", async () => {
+			const store = join(root, ".autorag", "datasources", "github", "default");
+			mkdirSync(store, { recursive: true });
+			const writeArchive = (content: string): void => {
+				writeFileSync(
+					join(store, "chunks.json"),
+					JSON.stringify({
+						version: 1,
+						skill: "github",
+						instance: "default",
+						updatedAt: 1,
+						chunks: [{ chunkId: "issue-1", docId: "doc-1", hierarchy: [], content, metadata: {} }],
+					}),
+				);
+			};
+			writeArchive("alpha fact");
+			const connectorProvenance = createConnectorProvenanceResolver({
+				workspaceRoot: root,
+				datasources: { github: true },
+			});
+			const github = scriptedDatasource("github", [
+				[{ source: "/github/default/chunks/issue-1", content: "alpha fact" }],
+			]);
+			const search = fauxAssistantMessage([fauxToolCall("search_datasource_github", { query: "q" })], {
+				stopReason: "toolUse",
+			});
+			const tui = await tuiAgent(
+				[
+					search,
+					citingStep((ids) => `Archive [${ids[0]}].`),
+					citingStep((ids) => `Archive again [${ids[0]}].`),
+					citingStep((ids) => `Archive changed [${ids[0]}].`),
+				],
+				jevRoute("extra"),
+				{ datasourceSkills: [github], connectorProvenance },
+			);
+			try {
+				const first = await tui.agent.searchDocuments("what is alpha?");
+				expect(first.results).toHaveLength(1);
+
+				const second = await tui.agent.searchDocuments("what is alpha again?");
+				expect(
+					second.diagnostics?.some(
+						(candidate) => candidate.code === "reused-source-unverified" && candidate.source === "agent",
+					),
+				).toBe(false);
+
+				writeArchive("alpha changed");
+				const third = await tui.agent.searchDocuments("what is alpha now?");
+				expect(third.answer).toContain("[1]");
+				const diagnostic = third.diagnostics?.find(
+					(candidate) => candidate.code === "reused-source-unverified" && candidate.source === "agent",
+				);
+				expect(diagnostic).toMatchObject({ severity: "warning", reason: "modified", source: "agent" });
+			} finally {
+				await tui.dispose();
+			}
+		});
+
+		it("reports a reused version-less connector citation whose connector is no longer configured", async () => {
+			const connectorProvenance = createConnectorProvenanceResolver({ workspaceRoot: root, datasources: {} });
+			const github = scriptedDatasource("github", [
+				[{ source: "/github/default/chunks/issue-1", content: "alpha fact" }],
+			]);
+			const search = fauxAssistantMessage([fauxToolCall("search_datasource_github", { query: "q" })], {
+				stopReason: "toolUse",
+			});
+			const tui = await tuiAgent(
+				[search, citingStep((ids) => `Archive [${ids[0]}].`), citingStep((ids) => `Archive again [${ids[0]}].`)],
+				jevRoute("extra"),
+				{ datasourceSkills: [github], connectorProvenance },
+			);
+			try {
+				const first = await tui.agent.searchDocuments("what is alpha?");
+				expect(first.results).toHaveLength(1);
+
+				const second = await tui.agent.searchDocuments("what is alpha again?");
+				expect(second.answer).toContain("[1]");
+				const diagnostic = second.diagnostics?.find(
+					(candidate) => candidate.code === "reused-source-unverified" && candidate.source === "agent",
+				);
+				expect(diagnostic).toMatchObject({ severity: "warning", reason: "unverifiable", source: "agent" });
+				expect(diagnostic?.message).toContain("unverifiable (local archive unavailable)");
+			} finally {
+				await tui.dispose();
+			}
+		});
+
+		it("reports a reused server-source connector citation and keeps the answer and citation", async () => {
+			const connectorProvenance = createConnectorProvenanceResolver({
+				workspaceRoot: root,
+				datasources: { lark: true },
+			});
+			const lark = scriptedDatasource("lark", [
+				[{ source: "/lark/default/messages/msg-1", content: "server fact" }],
+			]);
+			const search = fauxAssistantMessage([fauxToolCall("search_datasource_lark", { query: "q" })], {
+				stopReason: "toolUse",
+			});
+			const tui = await tuiAgent(
+				[search, citingStep((ids) => `Server [${ids[0]}].`), citingStep((ids) => `Server again [${ids[0]}].`)],
+				jevRoute("extra"),
+				{ datasourceSkills: [lark], connectorProvenance },
+			);
+			try {
+				const first = await tui.agent.searchDocuments("what is on the server?");
+				expect(first.results).toHaveLength(1);
+
+				const second = await tui.agent.searchDocuments("what is on the server again?");
+				expect(second.answer).toContain("[1]");
+				const diagnostic = second.diagnostics?.find(
+					(candidate) => candidate.code === "reused-source-unverified" && candidate.source === "agent",
+				);
+				expect(diagnostic).toMatchObject({ severity: "warning", reason: "server-source", source: "agent" });
 			} finally {
 				await tui.dispose();
 			}

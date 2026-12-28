@@ -254,7 +254,7 @@ export class WombatSkill implements DatasourceSkill {
 				"Every result starts with a label line, `[<sessionKey> | turns A-B | YYYY-MM-DD HH:MM UTC | title | project]`, followed by the snippet. `sessionKey` is `<agent>:<session id>`.",
 				"",
 				"## Native CLI",
-				"The external `wombat` CLI owns the mirror, the index and the session catalog. To read more than a snippet, call it through `bash` with the `sessionKey` from the result's label:",
+				"The external `wombat` CLI owns the mirror, the index and the session catalog. Provenance verification reads the recorded chunk from the catalog read-only. To read more than a snippet, call it through `bash` with the `sessionKey` from the result's label:",
 				"- `wombat show <sessionKey> [--turn N]`: the full cleaned conversation, or one turn.",
 				"- `wombat trace <sessionKey> --turn N --context K`: the original session log around that turn, including the tool calls and outputs that the index leaves out.",
 				"- `wombat grep [--literal] [--ignore-case] [--agent <agent>] <pattern> --json`: exact ripgrep match over parsed session mirrors without invoking MinSync.",

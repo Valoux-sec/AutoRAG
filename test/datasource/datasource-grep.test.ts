@@ -361,7 +361,7 @@ describe("DatasourceSkill.grep across real datasource types", () => {
 		await gh.index();
 		const ghHits = await gh.grep!("GH_ERR_123", { literal: true });
 		expect(ghHits).toHaveLength(1);
-		expect(ghHits[0]?.source).toContain("/github/default/");
+		expect(ghHits[0]?.source).toBe(`/github/default/chunks/${ghHits[0]?.metadata?.chunkId}`);
 
 		// 3. Notion (notcrawl SQLite sidecar)
 		const notcrawlDb = join(root, "notcrawl.db");

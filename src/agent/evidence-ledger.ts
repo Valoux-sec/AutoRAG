@@ -5,12 +5,14 @@ import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import { EVIDENCE_CONTENT_CHARS } from "../retrieval/evidence-id.ts";
 import {
-	captureLocalSourceVersion,
+	type ConnectorSourceResolver,
+	captureSourceVersion,
 	type SourceCaptureCache,
 	type SourceVersion,
+	sourceVersionEquals,
 } from "../retrieval/source-provenance.ts";
 import type { RetrievalResult } from "../retrieval/types.ts";
-import type { AutoRAGEvidenceRef } from "./results.ts";
+import { type AutoRAGEvidenceRef, sourceVersionSchema } from "./results.ts";
 
 const MAX_CONTENT_CHARS = EVIDENCE_CONTENT_CHARS;
 
@@ -35,12 +37,6 @@ export interface LedgerEvidenceInput {
 }
 
 export const EVIDENCE_ENTRY_TYPE = "autorag.evidence";
-
-const sourceVersionSchema = Type.Object({
-	kind: Type.Literal("local-file"),
-	version: Type.String(),
-	sha256: Type.String({ pattern: "^[0-9a-f]{64}$" }),
-});
 
 const ledgerEntrySchema = Type.Object({
 	id: Type.String({ pattern: "^e[1-9][0-9]*$" }),
@@ -152,10 +148,19 @@ export class EvidenceLedger {
 	private lastOrdinal = 0;
 	private resultsObserver: EvidenceResultsObserver | undefined;
 	private readonly reusedIds = new Set<string>();
-	private readonly sourceCaptureCache: SourceCaptureCache = new Map<
-		string,
-		{ version: string; sourceVersion: SourceVersion }
-	>();
+	private connectorProvenance: ConnectorSourceResolver | undefined;
+	private readonly sourceCaptureCache: SourceCaptureCache = new Map();
+
+	setConnectorProvenance(resolver: ConnectorSourceResolver | undefined): void {
+		this.connectorProvenance = resolver;
+	}
+
+	private captureSource(source: string): SourceVersion | undefined {
+		return captureSourceVersion(source, {
+			...(this.connectorProvenance !== undefined ? { connectors: this.connectorProvenance } : {}),
+			cache: this.sourceCaptureCache,
+		});
+	}
 
 	observeResults(observer: EvidenceResultsObserver | undefined): void {
 		this.resultsObserver = observer;
@@ -206,14 +211,11 @@ export class EvidenceLedger {
 				changed = true;
 			}
 			if (this.reusedIds.has(existing.id)) {
-				const captured = captureLocalSourceVersion(input.source, this.sourceCaptureCache);
+				const captured = this.captureSource(input.source);
 				if (captured !== undefined) {
 					// Freshly collected again in this run: refresh the captured source version.
 					this.reusedIds.delete(existing.id);
-					if (
-						existing.sourceVersion?.version !== captured.version ||
-						existing.sourceVersion?.sha256 !== captured.sha256
-					) {
+					if (!sourceVersionEquals(existing.sourceVersion, captured)) {
 						existing.sourceVersion = captured;
 						changed = true;
 					}
@@ -227,7 +229,7 @@ export class EvidenceLedger {
 			if (changed) this.unsaved.add(existing);
 			return existing.id;
 		}
-		const captured = captureLocalSourceVersion(input.source, this.sourceCaptureCache);
+		const captured = this.captureSource(input.source);
 		const entry: LedgerEntry = {
 			...input,
 			content,
@@ -287,7 +289,7 @@ export class EvidenceLedger {
 		const bySource = this.entries.filter((entry) => entry.source.normalize("NFC") === sourceKey);
 		if (bySource.length > 0) return bySource.map(toEvidenceRef);
 		if (options.allowLocalFiles && isAbsolute(ref) && isRegularFile(ref)) {
-			const captured = captureLocalSourceVersion(ref, this.sourceCaptureCache);
+			const captured = this.captureSource(ref);
 			return [
 				{
 					method: "bash",

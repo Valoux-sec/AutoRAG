@@ -1,4 +1,3 @@
-import { isAbsolute, join, resolve } from "node:path";
 import { FallbackRetrievalMethod } from "../../../retrieval/fallback.ts";
 import type { RetrievalMethod } from "../../../retrieval/types.ts";
 import { grepMailcrawlArchiveSqlite } from "../../grep.ts";
@@ -18,7 +17,7 @@ import type {
 	SourceDescription,
 } from "../../types.ts";
 import { MailcrawlClient, type MailcrawlIndexClient } from "./client.ts";
-import { validateMailcrawlInstanceId } from "./config.ts";
+import { mailcrawlArchivePath, validateMailcrawlInstanceId } from "./config.ts";
 import { MailcrawlMethod } from "./methods.ts";
 import type { MailcrawlOptions, MailcrawlSyncResult } from "./types.ts";
 
@@ -130,10 +129,8 @@ export class MailcrawlSkill implements DatasourceSkill {
 	async grep(pattern: string, options?: DatasourceGrepOptions): Promise<readonly DatasourceGrepHit[]> {
 		if (pattern.length === 0) return [];
 		options?.signal?.throwIfAborted();
-		const dir = this.dataDir ?? this.envDataDir ?? process.env.MAILCRAWL_DATA_DIR ?? ".mailcrawl";
-		const resolvedDir = isAbsolute(dir) ? dir : resolve(dir);
 		return grepMailcrawlArchiveSqlite({
-			dbPath: join(resolvedDir, "archive.sqlite"),
+			dbPath: mailcrawlArchivePath(this.dataDir, this.envDataDir),
 			datasourceId: "mailcrawl",
 			instanceId: this.instanceId,
 			account: this.account,

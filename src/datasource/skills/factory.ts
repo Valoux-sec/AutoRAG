@@ -14,7 +14,12 @@ import { canonicalDatasourceTemplate } from "../template-aliases.ts";
 import type { DatasourceSkill } from "../types.ts";
 import { type AppleNotesConnectorOptions, AppleNotesSkill } from "./apple-notes/index.ts";
 import { type BookmarksConnectorOptions, BookmarksSkill } from "./bookmarks/index.ts";
-import { ClawGalleryClient, type ClawGalleryOptions, ClawGallerySkill } from "./clawgallery/index.ts";
+import {
+	ClawGalleryClient,
+	type ClawGalleryOptions,
+	ClawGallerySkill,
+	clawGalleryDefaultConfigDir,
+} from "./clawgallery/index.ts";
 import {
 	DiscordAttachmentStore,
 	DiscrawlClient,
@@ -286,7 +291,7 @@ const BUILDERS: Readonly<Record<string, SkillBuilder>> = {
 		const clientOptions: ClawGalleryOptions = {
 			...connector,
 			...(connector.configDir === undefined && workspaceRoot !== undefined
-				? { configDir: `${workspaceRoot}/.autorag/datasources/clawgallery/${registrationName}` }
+				? { configDir: clawGalleryDefaultConfigDir(workspaceRoot, registrationName) }
 				: {}),
 		};
 		return new ClawGallerySkill({

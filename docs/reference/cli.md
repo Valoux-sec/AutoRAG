@@ -180,13 +180,13 @@ A message the agent wants to send (`send_message`, when you configured `messagin
 autorag evidence <session> [flags]
 ```
 
-Shows the persisted source and chunk evidence attached to a search session, as recorded in retrieval memory. Local file chunks are rechecked against their recorded version when read; the command applies the configured search paths and excludes first.
+Shows the persisted source and chunk evidence attached to a search session, as recorded in retrieval memory. Local file chunks and connector local archives are rechecked against their recorded version when read; the command applies the configured search paths, excludes, and datasources first. Server-source connectors are not checked locally.
 
 | Flag | Type | Default | Meaning |
 |---|---|---|---|
 | `--result <n>` | integer > 0 | all results | Show evidence for a single numbered result |
 
-JSON output serializes `{sessionId, results:[...]}`. Each chunk carries `sourceVersion` when one was recorded and, for local files, a live `verification` with `status` (`unchanged`, `modified`, `deleted`, `access-denied`, or `unverifiable`), `checkedAt`, an optional `reason`, and the current version/SHA-256 when the file changed. Text output prints `sourceVersion.version`, `sourceSha256`, and the verification status, reason, and current values when modified (`checkedAt` is JSON-only). MCP clients normally use the `autorag.evidence` tool; this command stays available for terminal maintenance.
+JSON output serializes `{sessionId, results:[...]}`. Each chunk carries `sourceVersion` when one was recorded (`local-file` with `version`/`sha256`, `local-archive` with `connector`/`instanceId`/`recordId`/`sha256`, or `server-source` with `connector`/`instanceId`) and a live `verification` with `status` (`unchanged`, `local-copy-match`, `modified`, `deleted`, `access-denied`, `server-source`, or `unverifiable`), `checkedAt`, an optional `reason` (`missing-source-version`, `archive-unavailable`, `archive-not-supported`, `outside-search-scope`, `excluded`, `permission-denied`, or `not-a-regular-file`), and the current version/SHA-256 when the source changed. Local archives are compared by recorded record ID against the configured datasources; server-source connectors are not read locally. Text output prints `sourceVersion.version`/`sourceSha256` for local files, `sourceArchive`/`sourceRecordId`/`sourceSha256` for local archives, `sourceConnector` for server sources, and the verification status, reason, and current values when modified (`checkedAt` is JSON-only). MCP clients normally use the `autorag.evidence` tool; this command stays available for terminal maintenance.
 
 ## memory
 

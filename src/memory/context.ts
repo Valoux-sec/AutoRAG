@@ -1,5 +1,11 @@
 import type { Embedder } from "../embedding/embedder.ts";
-import type { SourceCheckStatus, SourceVerification } from "../retrieval/source-provenance.ts";
+import {
+	isVerifiedSourceStatus,
+	type SourceCheckReason,
+	type SourceCheckStatus,
+	type SourceVerification,
+	sourceVersionIdentity,
+} from "../retrieval/source-provenance.ts";
 import type { JudgedEvidenceRecord } from "./judged-evidence.ts";
 import type { RetrievalInsight, RetrievalMemory } from "./memory.ts";
 import { CURRENT_CONVERSATION_RECORD_LIMIT, renderMemoryContext } from "./renderer.ts";
@@ -11,18 +17,13 @@ export interface MemoryContextOptions {
 	readonly isInsightVisible?: (insight: RetrievalInsight) => boolean;
 	readonly embedder?: Embedder;
 	readonly vectorStorePath?: string;
-	/**
-	 * Re-check a reused record's original source. Returns undefined when the
-	 * record is not a local source (out of scope for phase 1). A non-unchanged
-	 * status omits the record from the context so an unverified old excerpt is
-	 * never presented as current evidence.
-	 */
 	readonly verifySource?: (record: JudgedEvidenceRecord) => SourceVerification | undefined;
 }
 
 export interface ReusedSourceIssue {
 	readonly source: string;
 	readonly status: SourceCheckStatus;
+	readonly reason?: SourceCheckReason;
 }
 
 export interface MemoryContext {
@@ -53,17 +54,23 @@ export async function loadMemoryContext(
 	const issueKeys = new Set<string>();
 	const isCurrentEvidence = (record: JudgedEvidenceRecord): boolean => {
 		if (verifySource === undefined) return true;
-		const cacheKey = `${record.source.normalize("NFC")}\0${record.sourceVersion?.version ?? ""}\0${record.sourceVersion?.sha256 ?? ""}`;
+		const cacheKey = `${record.source.normalize("NFC")}\0${sourceVersionIdentity(record.sourceVersion)}`;
 		let verification = verificationCache.get(cacheKey);
 		if (!verificationCache.has(cacheKey)) {
 			verification = verifySource(record);
 			verificationCache.set(cacheKey, verification);
 		}
-		if (verification === undefined || verification.status === "unchanged") return true;
-		const issueKey = `${record.source.normalize("NFC")}\0${verification.status}`;
+		if (verification === undefined || isVerifiedSourceStatus(verification.status)) return true;
+		const issueKey = `${record.source.normalize("NFC")}\0${verification.status}\0${verification.reason ?? ""}`;
 		if (!issueKeys.has(issueKey)) {
 			issueKeys.add(issueKey);
-			sourceIssues.push({ source: record.source, status: verification.status });
+			sourceIssues.push({
+				source: record.source,
+				status: verification.status,
+				...(verification.status === "unverifiable" && verification.reason !== undefined
+					? { reason: verification.reason }
+					: {}),
+			});
 		}
 		return false;
 	};

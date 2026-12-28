@@ -1,4 +1,8 @@
-import { type SourceCheckStatus, sourceCheckStatusLabel } from "../retrieval/source-provenance.ts";
+import {
+	type SourceCheckReason,
+	type SourceCheckStatus,
+	sourceCheckStatusLabel,
+} from "../retrieval/source-provenance.ts";
 import type { JudgedEvidenceRecord } from "./judged-evidence.ts";
 import type { RetrievalInsight } from "./memory.ts";
 import type { SimilarQuestion } from "./similar-queries.ts";
@@ -64,15 +68,21 @@ ${rows.join("\n")}`;
 }
 
 function renderSourceIssues(
-	issues: readonly { readonly source: string; readonly status: SourceCheckStatus }[],
+	issues: readonly {
+		readonly source: string;
+		readonly status: SourceCheckStatus;
+		readonly reason?: SourceCheckReason;
+	}[],
 ): string {
 	const rows = issues
-		.map((issue) => `- source ${JSON.stringify(issue.source)} — ${sourceCheckStatusLabel(issue.status)}`)
+		.map(
+			(issue) => `- source ${JSON.stringify(issue.source)} — ${sourceCheckStatusLabel(issue.status, issue.reason)}`,
+		)
 		.join("\n");
 	return [
 		"## Omitted Reused Evidence (not current evidence)",
 		"",
-		"These old excerpts were left out because their local source could not be verified. Search again to confirm; do not treat the old excerpts as current evidence.",
+		"These old excerpts were left out because their source could not be verified locally. Search again to confirm; do not treat the old excerpts as current evidence.",
 		"",
 		rows,
 	].join("\n");

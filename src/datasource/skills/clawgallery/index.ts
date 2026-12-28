@@ -1,8 +1,10 @@
+export { readClawGalleryRecord, resolveClawGalleryArchiveDir } from "./archive.ts";
 export { ClawGalleryClient } from "./client.ts";
 export { ClawGalleryMethod, type ClawGalleryMethodOptions, type ClawGallerySearchClient } from "./methods.ts";
 export {
 	CLAWGALLERY_DATASOURCE_ID,
 	CLAWGALLERY_SOURCE_KIND,
+	clawGalleryDefaultConfigDir,
 	clawGallerySourcePath,
 	parseClawGallerySourcePath,
 } from "./paths.ts";

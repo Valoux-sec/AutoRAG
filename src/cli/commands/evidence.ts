@@ -1,7 +1,8 @@
+import { createConnectorProvenanceResolver } from "../../datasource/connector-source-provenance.ts";
 import type { EvidenceChunkRecord, MemorySchema } from "../../memory/memory.ts";
 import { RetrievalMemory } from "../../memory/memory.ts";
 import {
-	isLocalSourceInScope,
+	type ConnectorSourceResolver,
 	type SourceScope,
 	type SourceVerification,
 	SourceVerifier,
@@ -32,6 +33,7 @@ interface EvidenceView {
 
 export interface EvidenceForOptions {
 	readonly scope?: SourceScope;
+	readonly connectors?: ConnectorSourceResolver;
 }
 
 function parseResultNumber(value: string | boolean | undefined): number | undefined {
@@ -46,7 +48,10 @@ export function evidenceFor(
 	resultNumber?: number,
 	options: EvidenceForOptions = {},
 ) {
-	const verifier = new SourceVerifier({ scope: options.scope });
+	const verifier = new SourceVerifier({
+		scope: options.scope,
+		...(options.connectors !== undefined ? { connectors: options.connectors } : {}),
+	});
 	const results = schema.curatedResults
 		.filter((result) => result.sessionId === sessionId)
 		.filter((result) => resultNumber === undefined || result.number === resultNumber)
@@ -56,10 +61,7 @@ export function evidenceFor(
 				.map((id) => schema.evidenceChunks.find((chunk) => chunk.stableEvidenceId === id))
 				.filter((chunk): chunk is EvidenceChunkRecord => chunk !== undefined)
 				.map((chunk) => {
-					const verification =
-						chunk.sourceVersion !== undefined || isLocalSourceInScope(chunk.source, options.scope)
-							? verifier.verify(chunk.source, chunk.sourceVersion)
-							: undefined;
+					const verification = verifier.verify(chunk.source, chunk.sourceVersion);
 					return {
 						stableEvidenceId: chunk.stableEvidenceId,
 						method: chunk.method,
@@ -104,11 +106,21 @@ function renderEvidence(view: ReturnType<typeof evidenceFor>, json: boolean): st
 			if (chunk.pageEnd !== undefined) lines.push(`  pageEnd: ${chunk.pageEnd}`);
 			if (chunk.section !== undefined) lines.push(`  section: ${chunk.section}`);
 			if (chunk.sourceVersion !== undefined) {
-				lines.push(`  sourceVersion: ${chunk.sourceVersion.version}`);
-				lines.push(`  sourceSha256: ${chunk.sourceVersion.sha256}`);
+				if (chunk.sourceVersion.kind === "local-file") {
+					lines.push(`  sourceVersion: ${chunk.sourceVersion.version}`);
+					lines.push(`  sourceSha256: ${chunk.sourceVersion.sha256}`);
+				} else if (chunk.sourceVersion.kind === "local-archive") {
+					lines.push(`  sourceArchive: ${chunk.sourceVersion.connector}/${chunk.sourceVersion.instanceId}`);
+					lines.push(`  sourceRecordId: ${chunk.sourceVersion.recordId}`);
+					lines.push(`  sourceSha256: ${chunk.sourceVersion.sha256}`);
+				} else {
+					lines.push(`  sourceConnector: ${chunk.sourceVersion.connector}/${chunk.sourceVersion.instanceId}`);
+				}
 			}
 			if (chunk.verification !== undefined) {
-				lines.push(`  verification: ${sourceCheckStatusLabel(chunk.verification.status)}`);
+				lines.push(
+					`  verification: ${sourceCheckStatusLabel(chunk.verification.status, chunk.verification.reason)}`,
+				);
 				if (chunk.verification.reason !== undefined)
 					lines.push(`  verificationReason: ${chunk.verification.reason}`);
 				if (chunk.verification.status === "modified") {
@@ -139,6 +151,10 @@ export async function runEvidence(ctx: CommandContext): Promise<number> {
 		memory.load();
 		const view = evidenceFor(memory.getSchema(), sessionId, parseResultNumber(ctx.flags.result), {
 			scope: { searchPaths: config.searchPaths, excludePaths: config.excludePaths ?? [] },
+			connectors: createConnectorProvenanceResolver({
+				workspaceRoot: config.workspacePath,
+				datasources: config.datasources,
+			}),
 		});
 		if (view.results.length === 0) {
 			ctx.stderr(renderError(new Error(`No evidence found for session ${sessionId}.`), { json: ctx.json }));

@@ -9,11 +9,25 @@ import {
 	ANSWER_UNCERTAINTY_RULE,
 } from "./answer-guidelines.ts";
 
-const sourceVersionSchema = Type.Object({
-	kind: Type.Literal("local-file"),
-	version: Type.String(),
-	sha256: Type.String({ pattern: "^[0-9a-f]{64}$" }),
-});
+export const sourceVersionSchema = Type.Union([
+	Type.Object({
+		kind: Type.Literal("local-file"),
+		version: Type.String(),
+		sha256: Type.String({ pattern: "^[0-9a-f]{64}$" }),
+	}),
+	Type.Object({
+		kind: Type.Literal("local-archive"),
+		connector: Type.String({ minLength: 1 }),
+		instanceId: Type.String({ minLength: 1 }),
+		recordId: Type.String({ minLength: 1 }),
+		sha256: Type.String({ pattern: "^[0-9a-f]{64}$" }),
+	}),
+	Type.Object({
+		kind: Type.Literal("server-source"),
+		connector: Type.String({ minLength: 1 }),
+		instanceId: Type.String({ minLength: 1 }),
+	}),
+]);
 
 const evidenceRefSchema = Type.Object({
 	method: Type.String({ description: "Retrieval method namespace for this evidence chunk" }),

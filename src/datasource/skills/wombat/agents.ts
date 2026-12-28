@@ -195,12 +195,26 @@ export function detectLocalWombatAgents(
 	});
 }
 
-export function wombatMirrorDir(
+export function wombatDataDir(
 	options: Pick<WombatOptions, "dataDir" | "env">,
 	env: NodeJS.ProcessEnv = process.env,
 ): string {
 	const fromEnv = options.env?.WOMBAT_DATA_DIR ?? env.WOMBAT_DATA_DIR;
 	const configured = options.dataDir ?? (fromEnv !== undefined && fromEnv.length > 0 ? fromEnv : undefined);
 	const dataDir = configured === undefined ? join(resolveUserHome(env), ".wombat") : configured;
-	return join(isAbsolute(dataDir) ? dataDir : resolve(dataDir), "mirror");
+	return isAbsolute(dataDir) ? dataDir : resolve(dataDir);
+}
+
+export function wombatMirrorDir(
+	options: Pick<WombatOptions, "dataDir" | "env">,
+	env: NodeJS.ProcessEnv = process.env,
+): string {
+	return join(wombatDataDir(options, env), "mirror");
+}
+
+export function wombatCatalogPath(
+	options: Pick<WombatOptions, "dataDir" | "env">,
+	env: NodeJS.ProcessEnv = process.env,
+): string {
+	return join(wombatDataDir(options, env), "catalog.sqlite3");
 }

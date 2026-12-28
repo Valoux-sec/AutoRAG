@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildAgentOptions, ConfigError, resolveConfig } from "../../src/cli/config.ts";
 import type { DatasourceSkill } from "../../src/datasource/types.ts";
+import { SourceVerifier } from "../../src/retrieval/source-provenance.ts";
 import { withPlatform } from "../helpers/platform.ts";
 
 let tmpRoot: string;
@@ -23,6 +24,22 @@ function writeConfig(config: Record<string, unknown>): string {
 }
 
 describe("CLI config datasources wiring", () => {
+	it("keeps connector provenance when the config has no datasources", () => {
+		const configPath = writeConfig({
+			searchPaths: [tmpRoot],
+			workspacePath: tmpRoot,
+			memoryPath: join(tmpRoot, "memory.json"),
+			minSync: { autoInstall: false },
+		});
+		const options = buildAgentOptions(resolveConfig({ flags: { config: configPath } }));
+		expect(options.connectorProvenance).toBeDefined();
+		const verification = new SourceVerifier({
+			...(options.connectorProvenance !== undefined ? { connectors: options.connectorProvenance } : {}),
+			scope: { searchPaths: [tmpRoot] },
+		}).verify("/github/default/chunks/issue-1", undefined);
+		expect(verification).toMatchObject({ status: "unverifiable", reason: "archive-unavailable" });
+	});
+
 	it("materializes configured datasource skills into agent options", () => {
 		const configPath = writeConfig({
 			searchPaths: [tmpRoot],
