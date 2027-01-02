@@ -303,6 +303,48 @@ describe("progressive tiered indexing in AutoRAGAgent", () => {
 		expect(method.queryEmbedderModel()).toBeUndefined();
 	});
 
+	it("reports the SPLADE model for sparse channels and no model when the built workspace runs BM25 only", () => {
+		const minsyncDir = join(root, ".autorag", "minsync", ".minsync");
+		mkdirSync(minsyncDir, { recursive: true });
+		const method = new MinSyncVectorMethod({
+			root,
+			binaryPath: fakeMinSyncBin,
+			workspacePath: join(root, ".autorag", "minsync"),
+			autoInstall: false,
+			embedder: { id: "native:google/embeddinggemma-2" },
+			sparse: { id: "native:KURE-Sparse-nano" },
+			bm25: { enabled: true, language: "multilingual" },
+		});
+		expect(method.querySparseModel()).toBe("KURE-Sparse-nano");
+
+		writeFileSync(
+			join(minsyncDir, "config.toml"),
+			'[embedder]\nid = "none"\n\n[sparse]\nid = "native:KURE-Sparse-nano"\n\n[bm25]\nenabled = true\nlanguage = "multilingual"\n',
+			"utf8",
+		);
+		expect(method.querySparseModel()).toBe("KURE-Sparse-nano");
+
+		writeFileSync(
+			join(minsyncDir, "config.toml"),
+			'[embedder]\nid = "none"\n\n[sparse]\nid = "none"\n\n[bm25]\nenabled = true\nlanguage = "multilingual"\n',
+			"utf8",
+		);
+		expect(method.querySparseModel()).toBeUndefined();
+	});
+
+	it("reports no SPLADE model when sparse retrieval is disabled", () => {
+		const method = new MinSyncVectorMethod({
+			root,
+			binaryPath: fakeMinSyncBin,
+			workspacePath: join(root, ".autorag", "minsync"),
+			autoInstall: false,
+			embedder: { id: "native:google/embeddinggemma-2" },
+			sparse: { id: "none" },
+			bm25: { enabled: true, language: "multilingual" },
+		});
+		expect(method.querySparseModel()).toBeUndefined();
+	});
+
 	it("preserves Stage 1 bm25-only workspace when mode-switch preflight embedder check fails", async () => {
 		const wsDir = join(root, "minsync-preserve");
 		const dotDir = join(wsDir, ".minsync");
